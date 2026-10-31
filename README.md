@@ -53,7 +53,7 @@ mesoscopic_traffic_simulation/
 ## 🛠 Wymagania i Narzędzia
 
 - **C++**: Kompilator wspierający standard C++20 (GCC >= 11, Clang >= 13, MSVC >= 2019/2022) oraz CMake >= 3.20.
-- **Python**: Wersja >= 3.11 (zarządzanie pakietami przez `pip` lub `uv`).
+- **Python**: Wersja >= 3.10 (zarządzanie pakietami przez `pip` lub `uv`).
 - **Zewnętrzne biblioteki / Solvery** (opcjonalnie): HiGHS / SCIP / GLPK dla modułu `solvers/`.
 
 ---
