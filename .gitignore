@@ -1,0 +1,63 @@
+# Build and binary directories
+build/
+bin/
+lib/
+out/
+cmake-build-*/
+.cache/
+
+# Visual Studio / VS Code / CLion
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+*.userosv
+*.sln.docstates
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+ENV/
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+parts/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Testing & linting
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Jupyter Notebook checkpoints
+.ipynb_checkpoints/
+*-checkpoint.ipynb
+
+# Data directories (keep directory structure via .gitkeep, ignore actual datasets/results)
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+data/outputs/*
+!data/outputs/.gitkeep
+
+# OS specific files
+.DS_Store
+Thumbs.db
+desktop.ini
