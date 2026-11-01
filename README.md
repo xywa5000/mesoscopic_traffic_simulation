@@ -112,7 +112,20 @@ Dostępne poziomy odcięcia:
 * `residential` – pełna sieć drogowa z ulicami osiedlowymi (domyślny)
 * `service` – drogi wewnętrzne, parkingi i dojazdy
 
-### 4. Uruchamianie testów
+### 4. Kontrakcja topologiczna grafu (Super-nodes / Centroids)
+
+Zamiast prostego usuwania ulic osiedlowych, algorytm agreguje kwartały/kieszenie osiedlowe otoczone przez drogi wyższej klasy do pojedynczych wierzchołków (`centroids`) połączonych łącznikami wirtualnymi (`connectors`) z punktami wlotowymi do szkieletu:
+
+```bash
+# Uproszczenie sieci: szkielet do poziomu tertiary, zwijanie uliczek osiedlowych (residential)
+python scripts/data_prep/contract_network.py --skeleton-level tertiary --minor-level residential --plot-preview
+```
+
+Wynik:
+* Struktura grafu zapisywana w `data/processed/wroclaw_contracted_tertiary_residential.json` (dla silnika C++).
+* Podgląd wizualny z zaznaczonymi super-węzłami i łącznikami w `data/outputs/wroclaw_contracted_tertiary_residential_preview.png`.
+
+### 5. Uruchamianie testów
 
 - **Python (pytest)**:
   ```bash
