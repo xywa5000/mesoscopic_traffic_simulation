@@ -16,6 +16,7 @@ dependencies = [
     "pandas>=2.1.0",
     "scipy>=1.11.0",
     "networkx>=3.2",
+    "shapely>=2.0.0",
     "geopandas>=0.14.0",
     "osmnx>=1.8.0",
     "matplotlib>=3.8.0",
