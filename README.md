@@ -88,7 +88,31 @@ pip install -e .
 pip install -e ".[dev]"
 ```
 
-### 3. Uruchamianie testów
+### 3. Przygotowanie danych OSM i filtracja poziomu szczegółowości (Cutoff)
+
+Projekt umożliwia elastyczne odcinanie sieci drogowej na wybranym poziomie hierarchii funkcjonalnej:
+
+```bash
+# Wyświetlenie dostępnych poziomów odcięcia
+python scripts/data_prep/check_map.py --list-cutoffs
+
+# Pobranie i wycięcie danych z odcięciem na poziomie głównych arterii (primary):
+python scripts/data_prep/download_osm.py --cutoff primary
+
+# Wizualizacja sieci z odcięciem na poziomie dróg zbiorczych (secondary):
+python scripts/data_prep/check_map.py --cutoff secondary
+```
+
+Dostępne poziomy odcięcia:
+* `motorway` – tylko autostrady i AOW (A8/A4)
+* `trunk` – drogi ekspresowe i tranzytowe (+ autostrady)
+* `primary` – główne arterie miejskie i trasy wylotowe
+* `secondary` – drogi zbiorcze i powiatowe
+* `tertiary` – drogi lokalne kluczowe
+* `residential` – pełna sieć drogowa z ulicami osiedlowymi (domyślny)
+* `service` – drogi wewnętrzne, parkingi i dojazdy
+
+### 4. Uruchamianie testów
 
 - **Python (pytest)**:
   ```bash
