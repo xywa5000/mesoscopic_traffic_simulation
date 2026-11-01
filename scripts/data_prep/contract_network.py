@@ -1,0 +1,659 @@
+#!/usr/bin/env python3
+"""
+scripts/data_prep/contract_network.py
+
+Performs planar face-based topological network contraction (super-node / centroid aggregation):
+1. Takes the arterial skeleton network (<= skeleton level X, e.g. tertiary).
+2. Computes the planar faces (enclosed blocks/polygons) of the skeleton network using polygonization.
+3. For each planar face containing minor streets (<= minor level Y, e.g. residential):
+   - Computes EXACTLY ONE centroid super-node strictly inside the face.
+   - Identifies intersection points where minor streets meet the surrounding skeleton boundary.
+   - Clusters/deduplicates nearby boundary points (anti-fan filter) so a street entrance is ONE gateway,
+     not a comb of 20 shape nodes along a curve.
+   - Draws clean radial connectors from the face centroid to the distinct boundary gateways.
+4. Detects and marks all external map entry corridors (where highways/arteries cross the bounding box border).
+5. Exports the simplified graph for C++ simulation and generates a high-resolution preview.
+"""
+
+import os
+import sys
+import math
+import json
+import argparse
+from pathlib import Path
+from collections import defaultdict
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from scripts.utils.road_hierarchy import (
+    CUTOFF_CHOICES,
+    ROAD_HIERARCHY_LEVELS,
+)
+
+DEFAULT_INPUT = PROJECT_ROOT / "data" / "raw" / "wroclaw_roads.osm.pbf"
+FALLBACK_INPUT = PROJECT_ROOT / "data" / "raw" / "wroclaw.osm.pbf"
+DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "data" / "processed"
+DEFAULT_PREVIEW_DIR = PROJECT_ROOT / "data" / "outputs"
+
+
+def haversine_distance(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
+    """Distance in meters between two coordinates."""
+    r = 6371000.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    delta_phi = math.radians(lat2 - lat1)
+    delta_lambda = math.radians(lon2 - lon1)
+
+    a = (math.sin(delta_phi / 2.0) ** 2 +
+         math.cos(phi1) * math.cos(phi2) * math.sin(delta_lambda / 2.0) ** 2)
+    return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
+
+
+def cluster_gateways(gateway_nodes: list, nodes_dict: dict, cluster_radius_m: float = 45.0) -> list:
+    """
+    Deduplicates and clusters gateway nodes that are close to each other
+    (e.g. multiple vertices along the same curve or opposite sides of a divided avenue).
+    Returns a list of representative gateway node IDs.
+    """
+    if not gateway_nodes:
+        return []
+
+    valid_nodes = [nid for nid in gateway_nodes if nid in nodes_dict]
+    if len(valid_nodes) <= 1:
+        return valid_nodes
+
+    clusters = []
+    used = set()
+
+    for i, nid_a in enumerate(valid_nodes):
+        if nid_a in used:
+            continue
+        cluster = [nid_a]
+        used.add(nid_a)
+        lon_a, lat_a = nodes_dict[nid_a]
+
+        for nid_b in valid_nodes[i + 1:]:
+            if nid_b in used:
+                continue
+            lon_b, lat_b = nodes_dict[nid_b]
+            if haversine_distance(lon_a, lat_a, lon_b, lat_b) <= cluster_radius_m:
+                cluster.append(nid_b)
+                used.add(nid_b)
+        clusters.append(cluster)
+
+    return [c[0] for c in clusters]
+
+
+def cluster_entry_points(entry_nodes: list, nodes_dict: dict, cluster_radius_m: float = 180.0) -> list:
+    """
+    Groups external entry points belonging to the same dual-carriageway highway corridor
+    (e.g. inbound/outbound lanes separated by wide medians up to 180m, such as S5 in the north or DK35 in the south).
+    Returns list of dicts with midpoint coordinate and member node IDs.
+    """
+    valid_nodes = [nid for nid in entry_nodes if nid in nodes_dict]
+    used = set()
+    corridors = []
+
+    for i, nid_a in enumerate(valid_nodes):
+        if nid_a in used:
+            continue
+        group = [nid_a]
+        used.add(nid_a)
+        lon_a, lat_a = nodes_dict[nid_a]
+
+        for nid_b in valid_nodes[i + 1:]:
+            if nid_b in used:
+                continue
+            lon_b, lat_b = nodes_dict[nid_b]
+            if haversine_distance(lon_a, lat_a, lon_b, lat_b) <= cluster_radius_m:
+                group.append(nid_b)
+                used.add(nid_b)
+
+        avg_lon = sum(nodes_dict[n][0] for n in group) / len(group)
+        avg_lat = sum(nodes_dict[n][1] for n in group) / len(group)
+        corridors.append({
+            "lon": avg_lon,
+            "lat": avg_lat,
+            "node_ids": group,
+            "primary_node_id": group[0],
+        })
+
+    return corridors
+
+
+def load_network_from_pbf(pbf_path: Path, max_rank: int):
+    """Extracts nodes and ways from PBF up to max_rank."""
+    import osmium
+
+    class NetworkExtractor(osmium.SimpleHandler):
+        def __init__(self):
+            super().__init__()
+            self.nodes = {}
+            self.ways = []
+
+        def way(self, w):
+            hw = w.tags.get("highway")
+            if not hw:
+                return
+
+            matched_rank = None
+            for key, val in ROAD_HIERARCHY_LEVELS.items():
+                if hw in val["tags"]:
+                    matched_rank = val["rank"]
+                    break
+
+            if matched_rank is None or matched_rank > max_rank:
+                return
+
+            coords = []
+            node_ids = []
+            for n in w.nodes:
+                try:
+                    coords.append((n.lon, n.lat))
+                    node_ids.append(n.ref)
+                    if n.ref not in self.nodes:
+                        self.nodes[n.ref] = (n.lon, n.lat)
+                except osmium.InvalidLocationError:
+                    pass
+
+            if len(coords) >= 2:
+                self.ways.append({
+                    "id": w.id,
+                    "highway": hw,
+                    "rank": matched_rank,
+                    "node_ids": node_ids,
+                    "coords": coords,
+                })
+
+    handler = NetworkExtractor()
+    print(f"[*] Extracting network from: {pbf_path}...")
+    handler.apply_file(str(pbf_path), locations=True, idx="flex_mem")
+    print(f"[+] Loaded {len(handler.ways):,} ways and {len(handler.nodes):,} nodes.")
+    return handler.nodes, handler.ways
+
+
+def contract_network_planar_faces(
+    nodes: dict,
+    ways: list,
+    skeleton_cutoff: str = "tertiary",
+    minor_cutoff: str = "residential",
+    cluster_radius_m: float = 45.0,
+    entry_cluster_radius_m: float = 180.0,
+):
+    """
+    Planar-face network contraction and boundary entry detection:
+    1. Polygonizes the skeleton network into urban blocks (faces).
+    2. Groups all minor streets inside each face -> 1 centroid super-node.
+    3. Connects to deduplicated/clustered gateways on the boundary of that face.
+    4. Identifies external entry corridors on the map perimeter.
+    """
+    from shapely.geometry import LineString, Point, Polygon, MultiLineString
+    from shapely.ops import polygonize, unary_union
+    from shapely import STRtree
+
+    skeleton_rank = ROAD_HIERARCHY_LEVELS[skeleton_cutoff]["rank"]
+    minor_rank = ROAD_HIERARCHY_LEVELS[minor_cutoff]["rank"]
+
+    # 1. Partition ways
+    skeleton_ways = [w for w in ways if w["rank"] <= skeleton_rank]
+    minor_ways = [w for w in ways if skeleton_rank < w["rank"] <= minor_rank]
+
+    print(f"[*] Partitioned network:")
+    print(f"    - Skeleton ways (<= {skeleton_cutoff}): {len(skeleton_ways):,}")
+    print(f"    - Minor ways ({skeleton_cutoff} < rank <= {minor_cutoff}): {len(minor_ways):,}")
+
+    skeleton_node_ids = set()
+    skeleton_lines = []
+    for w in skeleton_ways:
+        skeleton_node_ids.update(w["node_ids"])
+        skeleton_lines.append(LineString(w["coords"]))
+
+    # 2. Polygonize the skeleton network into Planar Faces (Blocks)
+    print("[*] Computing planar faces (polygonizing skeleton network)...")
+    merged_skeleton = unary_union(skeleton_lines)
+    faces = list(polygonize(merged_skeleton))
+    print(f"[+] Found {len(faces):,} planar faces (enclosed blocks) in the skeleton.")
+
+    valid_faces = []
+    for f in faces:
+        if 0.0000005 < f.area < 0.02:  # ~5000 m2 up to ~20 km2
+            valid_faces.append(f)
+    print(f"[+] Retained {len(valid_faces):,} realistic urban block faces.")
+
+    # 3. Spatial indexing of faces
+    face_tree = STRtree(valid_faces)
+
+    # 4. Assign minor ways to faces
+    face_minor_ways = defaultdict(list)
+    face_minor_nodes = defaultdict(set)
+    unassigned_minor_ways = []
+
+    for w in minor_ways:
+        line = LineString(w["coords"])
+        cand_idx = face_tree.query(line.centroid)
+        assigned = False
+        for idx in cand_idx:
+            face = valid_faces[idx]
+            if face.contains(line.centroid) or face.intersects(line):
+                face_minor_ways[idx].append(w)
+                face_minor_nodes[idx].update(w["node_ids"])
+                assigned = True
+                break
+        if not assigned:
+            unassigned_minor_ways.append(w)
+
+    print(f"[*] Assigned minor streets to {len(face_minor_ways):,} distinct urban faces.")
+
+    # 5. Build ONE Centroid per Face + Clustered Gateways
+    contracted_centroids = []
+    connector_edges = []
+    retained_skeleton_nodes = {nid: nodes[nid] for nid in skeleton_node_ids if nid in nodes}
+    internal_gateway_nodes = set()
+
+    for face_idx, f_ways in face_minor_ways.items():
+        face = valid_faces[face_idx]
+        internal_nids = face_minor_nodes[face_idx]
+
+        raw_gateways = list(internal_nids.intersection(skeleton_node_ids))
+        if not raw_gateways:
+            continue
+
+        deduped_gateways = cluster_gateways(raw_gateways, nodes, cluster_radius_m=cluster_radius_m)
+        if not deduped_gateways:
+            continue
+
+        rep_point = face.representative_point()
+        c_lon, c_lat = rep_point.x, rep_point.y
+        centroid_id = f"centroid_face_{face_idx}"
+
+        total_len = sum(
+            haversine_distance(c[k][0], c[k][1], c[k + 1][0], c[k + 1][1])
+            for w in f_ways
+            for c in [w["coords"]]
+            for k in range(len(c) - 1)
+        )
+
+        contracted_centroids.append({
+            "id": centroid_id,
+            "lon": c_lon,
+            "lat": c_lat,
+            "type": "face_centroid",
+            "internal_ways_count": len(f_ways),
+            "internal_road_length_m": round(total_len, 2),
+            "gateway_count": len(deduped_gateways),
+            "gateway_node_ids": deduped_gateways,
+        })
+
+        for gw_nid in deduped_gateways:
+            internal_gateway_nodes.add(gw_nid)
+            gw_lon, gw_lat = nodes[gw_nid]
+            dist = haversine_distance(c_lon, c_lat, gw_lon, gw_lat)
+            connector_edges.append({
+                "from": centroid_id,
+                "to": gw_nid,
+                "length_m": round(dist, 2),
+                "highway": "centroid_connector",
+                "coords": [(c_lon, c_lat), (gw_lon, gw_lat)],
+            })
+
+    # 6. Handle peripheral unassigned roads
+    if unassigned_minor_ways:
+        p_adj = defaultdict(set)
+        for w in unassigned_minor_ways:
+            nids = w["node_ids"]
+            for i in range(len(nids) - 1):
+                p_adj[nids[i]].add(nids[i + 1])
+                p_adj[nids[i + 1]].add(nids[i])
+
+        p_visited = set()
+        p_comp_idx = 0
+        for start in p_adj:
+            if start not in p_visited:
+                comp = set()
+                queue = [start]
+                p_visited.add(start)
+                while queue:
+                    curr = queue.pop()
+                    comp.add(curr)
+                    for nbr in p_adj[curr]:
+                        if nbr not in p_visited:
+                            p_visited.add(nbr)
+                            queue.append(nbr)
+
+                raw_gw = list(comp.intersection(skeleton_node_ids))
+                if not raw_gw:
+                    continue
+                deduped_gw = cluster_gateways(raw_gw, nodes, cluster_radius_m=cluster_radius_m)
+                if not deduped_gw:
+                    continue
+
+                valid_pts = [nodes[nid] for nid in comp if nid in nodes]
+                if not valid_pts:
+                    continue
+
+                p_lon = sum(p[0] for p in valid_pts) / len(valid_pts)
+                p_lat = sum(p[1] for p in valid_pts) / len(valid_pts)
+                p_cid = f"centroid_periph_{p_comp_idx}"
+                p_comp_idx += 1
+
+                contracted_centroids.append({
+                    "id": p_cid,
+                    "lon": p_lon,
+                    "lat": p_lat,
+                    "type": "peripheral_centroid",
+                    "internal_ways_count": 0,
+                    "internal_road_length_m": 0.0,
+                    "gateway_count": len(deduped_gw),
+                    "gateway_node_ids": deduped_gw,
+                })
+
+                for gw_nid in deduped_gw:
+                    internal_gateway_nodes.add(gw_nid)
+                    gw_lon, gw_lat = nodes[gw_nid]
+                    dist = haversine_distance(p_lon, p_lat, gw_lon, gw_lat)
+                    connector_edges.append({
+                        "from": p_cid,
+                        "to": gw_nid,
+                        "length_m": round(dist, 2),
+                        "highway": "centroid_connector",
+                        "coords": [(p_lon, p_lat), (gw_lon, gw_lat)],
+                    })
+
+    # 7. Identify External Map Entry Corridors (Wjazdy na mapę z zewnątrz)
+    # Every terminal endpoint (degree == 1 in the skeleton network) is an entry/exit to the simulation.
+    skeleton_deg = defaultdict(set)
+    for w in skeleton_ways:
+        nids = w["node_ids"]
+        for i in range(len(nids) - 1):
+            skeleton_deg[nids[i]].add(nids[i + 1])
+            skeleton_deg[nids[i + 1]].add(nids[i])
+
+    all_deg1_nids = [
+        nid for nid in skeleton_node_ids
+        if len(skeleton_deg[nid]) == 1 and nid in nodes
+    ]
+
+    # Cluster dual-carriageway lanes (up to entry_cluster_radius_m to merge S5 on north and DK35 on south)
+    corridors = cluster_entry_points(all_deg1_nids, nodes, cluster_radius_m=entry_cluster_radius_m)
+    external_entries = []
+    for i, corr in enumerate(corridors):
+        primary_nid = corr["primary_node_id"]
+        entry_hw = "arterial"
+        for w in skeleton_ways:
+            if primary_nid in (w["node_ids"][0], w["node_ids"][-1]):
+                entry_hw = w["highway"]
+                break
+
+        external_entries.append({
+            "id": f"external_entry_{i + 1}",
+            "node_id": primary_nid,
+            "node_ids": corr["node_ids"],
+            "lon": corr["lon"],
+            "lat": corr["lat"],
+            "highway": entry_hw,
+            "type": "external_boundary_entry",
+        })
+
+    print(f"\n[+] True Planar Contraction Summary:")
+    print(f"    - Unique Centroid Super-Nodes created: {len(contracted_centroids):,}")
+    print(f"    - Internal Gateway Nodes (wloty z osiedli): {len(internal_gateway_nodes):,}")
+    print(f"    - Clean Radial Connectors created: {len(connector_edges):,}")
+    print(f"    - External Map Entry Gates on ALL boundary roads: {len(external_entries):,}")
+
+    return {
+        "metadata": {
+            "skeleton_level": skeleton_cutoff,
+            "minor_level": minor_cutoff,
+            "total_skeleton_ways": len(skeleton_ways),
+            "total_centroids": len(contracted_centroids),
+            "total_internal_gateways": len(internal_gateway_nodes),
+            "total_connectors": len(connector_edges),
+            "total_external_entries": len(external_entries),
+            "total_skeleton_nodes": len(retained_skeleton_nodes),
+            "cluster_radius_m": cluster_radius_m,
+        },
+        "skeleton_nodes": retained_skeleton_nodes,
+        "skeleton_ways": [
+            {
+                "id": w["id"],
+                "highway": w["highway"],
+                "rank": w["rank"],
+                "node_ids": w["node_ids"],
+                "coords": w["coords"],
+            }
+            for w in skeleton_ways
+        ],
+        "centroids": contracted_centroids,
+        "internal_gateways": [
+            {"node_id": nid, "lon": nodes[nid][0], "lat": nodes[nid][1]}
+            for nid in internal_gateway_nodes if nid in nodes
+        ],
+        "external_entries": external_entries,
+        "connectors": connector_edges,
+    }
+
+
+def plot_contracted_preview(simplified_graph: dict, output_path: Path):
+    """Renders a visualization of the contracted network with marked centroids and entry points."""
+    import matplotlib
+    if not os.environ.get("DISPLAY"):
+        matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.collections import LineCollection
+    from matplotlib.lines import Line2D
+
+    print(f"[*] Rendering contracted network preview -> {output_path}...")
+    fig, ax = plt.subplots(figsize=(16, 16), facecolor="#0e0e0e")
+    ax.set_facecolor("#0e0e0e")
+
+    meta = simplified_graph["metadata"]
+
+    # 1. Skeleton ways (Arterial network)
+    skeleton_lines = [w["coords"] for w in simplified_graph["skeleton_ways"]]
+    lc_skeleton = LineCollection(
+        skeleton_lines,
+        colors="#3a86ff",
+        linewidths=1.1,
+        alpha=0.85,
+        zorder=2,
+    )
+    ax.add_collection(lc_skeleton)
+
+    # 2. Radial centroid connectors (Clean dashed lines)
+    connector_lines = [c["coords"] for c in simplified_graph["connectors"]]
+    lc_connectors = LineCollection(
+        connector_lines,
+        colors="#ffbe0b",
+        linewidths=0.8,
+        linestyles="--",
+        alpha=0.75,
+        zorder=3,
+    )
+    ax.add_collection(lc_connectors)
+
+    # 3. Internal Gateways on the skeleton (Wjazdy z osiedli na drogi nadrzędne)
+    gw_lons = [g["lon"] for g in simplified_graph.get("internal_gateways", [])]
+    gw_lats = [g["lat"] for g in simplified_graph.get("internal_gateways", [])]
+    if gw_lons:
+        ax.scatter(
+            gw_lons,
+            gw_lats,
+            color="#ffbe0b",
+            s=12,
+            alpha=0.85,
+            zorder=4,
+            edgecolors="#1a1a1a",
+            linewidths=0.3,
+        )
+
+    # 4. Face Centroid Super-Nodes (Zagregowane kwartały - 1 na ścianę)
+    c_lons = [c["lon"] for c in simplified_graph["centroids"]]
+    c_lats = [c["lat"] for c in simplified_graph["centroids"]]
+    ax.scatter(
+        c_lons,
+        c_lats,
+        color="#ff006e",
+        s=26,
+        alpha=0.95,
+        zorder=5,
+        edgecolors="white",
+        linewidths=0.5,
+    )
+
+    # 5. External Map Entry Gates (Wjazdy zewnętrzne na naszą mapę)
+    ext_lons = [e["lon"] for e in simplified_graph.get("external_entries", [])]
+    ext_lats = [e["lat"] for e in simplified_graph.get("external_entries", [])]
+    if ext_lons:
+        ax.scatter(
+            ext_lons,
+            ext_lats,
+            color="#00f5d4",
+            s=65,
+            alpha=1.0,
+            zorder=6,
+            edgecolors="white",
+            linewidths=1.2,
+        )
+
+    ax.autoscale()
+    ax.set_aspect("equal", adjustable="datalim")
+
+    ax.set_title(
+        f"Wrocław Contracted Network (Planar Faces & Entry Gates)\n"
+        f"Centroids: {meta['total_centroids']:,} | Internal Gateways: {meta['total_internal_gateways']:,} | "
+        f"External Map Entries: {meta.get('total_external_entries', 0):,}",
+        color="white",
+        fontsize=14,
+        pad=15,
+        fontweight="bold",
+    )
+    ax.tick_params(colors="gray", labelsize=9)
+    for spine in ax.spines.values():
+        spine.set_color("#2a2a2a")
+    ax.grid(True, color="#1c1c1c", linestyle="--", linewidth=0.5, alpha=0.5)
+    ax.set_xlabel("Longitude (°E)", color="gray", fontsize=10)
+    ax.set_ylabel("Latitude (°N)", color="gray", fontsize=10)
+
+    legend_handles = [
+        Line2D([0], [0], color="#3a86ff", lw=1.5, label=f"Szkielet nadrzędny (<= {meta['skeleton_level']})"),
+        Line2D([0], [0], color="#ffbe0b", lw=1.2, linestyle="--", label="Łączniki promieniowe (Radial Connectors)"),
+        Line2D([0], [0], marker="o", color="#ff006e", lw=0, markersize=7, label="Centroid osiedla (1 na kwartał)"),
+        Line2D([0], [0], marker="o", color="#ffbe0b", lw=0, markersize=4, label="Wloty z osiedla na szkielet (Internal Gateways)"),
+        Line2D([0], [0], marker="o", color="#00f5d4", markeredgecolor="white", lw=0, markersize=8, label="Wjazdy zewnętrzne na mapę (External Entry Gates)"),
+    ]
+    ax.legend(
+        handles=legend_handles,
+        loc="upper left",
+        facecolor="#161616",
+        edgecolor="#333333",
+        labelcolor="white",
+        fontsize=9,
+        framealpha=0.94,
+    )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=300, facecolor=fig.get_facecolor(), edgecolor="none")
+    print(f"[+] Preview saved successfully: {output_path}")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Contract enclosed minor street networks into centroid super-nodes using Planar Faces."
+    )
+    parser.add_argument(
+        "--input", "-i",
+        type=Path,
+        default=None,
+        help="Input .osm.pbf file (defaults to data/raw/wroclaw_roads.osm.pbf or wroclaw.osm.pbf)"
+    )
+    parser.add_argument(
+        "--skeleton-level", "-s",
+        choices=CUTOFF_CHOICES,
+        default="tertiary",
+        help="Higher-order arterial skeleton level (default: tertiary). Roads <= this level are preserved."
+    )
+    parser.add_argument(
+        "--minor-level", "-m",
+        choices=CUTOFF_CHOICES,
+        default="residential",
+        help="Maximum minor road level to aggregate into centroids (default: residential)."
+    )
+    parser.add_argument(
+        "--output", "-o",
+        type=Path,
+        default=None,
+        help="Path to output JSON file (defaults to data/processed/wroclaw_contracted_{skeleton}_{minor}.json)"
+    )
+    parser.add_argument(
+        "--cluster-radius",
+        type=float,
+        default=45.0,
+        help="Gateway clustering radius in meters to prevent fan artifacts along curves (default: 45m)."
+    )
+    parser.add_argument(
+        "--entry-cluster-radius",
+        type=float,
+        default=180.0,
+        help="Clustering radius in meters for external entry corridors to merge dual-carriageways (default: 180m)."
+    )
+    parser.add_argument(
+        "--plot-preview", "-p",
+        action="store_true",
+        help="Render and save high-resolution visual preview PNG"
+    )
+
+    args = parser.parse_args()
+
+    input_file = args.input
+    if not input_file:
+        if DEFAULT_INPUT.exists():
+            input_file = DEFAULT_INPUT
+        elif FALLBACK_INPUT.exists():
+            input_file = FALLBACK_INPUT
+        else:
+            print(f"[!] No input PBF found. Neither '{DEFAULT_INPUT}' nor '{FALLBACK_INPUT}' exists.")
+            sys.exit(1)
+
+    if args.output:
+        output_file = args.output
+    else:
+        DEFAULT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        output_file = (
+            DEFAULT_OUTPUT_DIR
+            / f"wroclaw_contracted_{args.skeleton_level}_{args.minor_level}.json"
+        )
+
+    preview_file = (
+        DEFAULT_PREVIEW_DIR
+        / f"wroclaw_contracted_{args.skeleton_level}_{args.minor_level}_preview.png"
+    )
+
+    max_rank = ROAD_HIERARCHY_LEVELS[args.minor_level]["rank"]
+    nodes, ways = load_network_from_pbf(input_file, max_rank=max_rank)
+
+    simplified = contract_network_planar_faces(
+        nodes=nodes,
+        ways=ways,
+        skeleton_cutoff=args.skeleton_level,
+        minor_cutoff=args.minor_level,
+        cluster_radius_m=args.cluster_radius,
+        entry_cluster_radius_m=args.entry_cluster_radius,
+    )
+
+    print(f"[*] Saving contracted graph -> {output_file}...")
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_file, "w", encoding="utf-8") as f:
+        json.dump(simplified, f, indent=2)
+    print(f"[+] Saved contracted graph ({output_file.stat().st_size / (1024 * 1024):.2f} MB)")
+
+    if args.plot_preview:
+        plot_contracted_preview(simplified, preview_file)
+
+    print("\n[OK] Planar network contraction completed successfully.")
+
+
+if __name__ == "__main__":
+    main()
