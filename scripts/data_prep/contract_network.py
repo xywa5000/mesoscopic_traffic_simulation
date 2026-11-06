@@ -51,6 +51,76 @@ def haversine_distance(lon1: float, lat1: float, lon2: float, lat2: float) -> fl
     return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
 
 
+def filter_largest_connected_component(skeleton_ways: list, nodes: dict):
+    """
+    Finds connected components of the skeleton network and keeps only the Largest Connected Component (LCC).
+    Drops isolated peripheral islands (e.g. disconnected loops south of highway A4).
+    Returns:
+        retained_ways: list of ways in LCC
+        lcc_node_ids: set of node IDs in LCC
+        dropped_info: list of metadata dicts for pruned components
+    """
+    adj = defaultdict(set)
+    for w in skeleton_ways:
+        nids = w["node_ids"]
+        for i in range(len(nids) - 1):
+            adj[nids[i]].add(nids[i + 1])
+            adj[nids[i + 1]].add(nids[i])
+
+    visited = set()
+    components = []
+    for start in adj:
+        if start not in visited:
+            comp = set()
+            queue = [start]
+            visited.add(start)
+            while queue:
+                curr = queue.pop()
+                comp.add(curr)
+                for nbr in adj[curr]:
+                    if nbr not in visited:
+                        visited.add(nbr)
+                        queue.append(nbr)
+            components.append(comp)
+
+    if len(components) <= 1:
+        print("[*] Skeleton network is fully connected (1 component).")
+        return skeleton_ways, set(adj.keys()), []
+
+    components.sort(key=len, reverse=True)
+    lcc = components[0]
+
+    dropped_info = []
+    for idx, comp in enumerate(components[1:], start=2):
+        c_ways = [w for w in skeleton_ways if w["node_ids"][0] in comp]
+        coords = [nodes[n] for n in comp if n in nodes]
+        if coords:
+            min_lon = min(c[0] for c in coords)
+            max_lon = max(c[0] for c in coords)
+            min_lat = min(c[1] for c in coords)
+            max_lat = max(c[1] for c in coords)
+            bbox_str = f"lon [{min_lon:.4f}, {max_lon:.4f}], lat [{min_lat:.4f}, {max_lat:.4f}]"
+        else:
+            bbox_str = "n/a"
+
+        dropped_info.append({
+            "component_id": idx,
+            "nodes_count": len(comp),
+            "ways_count": len(c_ways),
+            "bbox": bbox_str,
+        })
+
+    retained_ways = [w for w in skeleton_ways if w["node_ids"][0] in lcc]
+
+    print(f"[*] Graph Connectivity Analysis: Found {len(components)} skeleton components.")
+    print(f"    [+] Retained Largest Connected Component (LCC): {len(retained_ways):,} ways, {len(lcc):,} nodes")
+    print(f"    [-] Pruned {len(components) - 1} disconnected peripheral island(s):")
+    for info in dropped_info:
+        print(f"        - Island #{info['component_id']}: {info['ways_count']} ways, {info['nodes_count']} nodes ({info['bbox']})")
+
+    return retained_ways, lcc, dropped_info
+
+
 def cluster_gateways(gateway_nodes: list, nodes_dict: dict, cluster_radius_m: float = 45.0) -> list:
     """
     Deduplicates and clusters gateway nodes that are close to each other
@@ -183,6 +253,7 @@ def contract_network_planar_faces(
     minor_cutoff: str = "residential",
     cluster_radius_m: float = 45.0,
     entry_cluster_radius_m: float = 180.0,
+    filter_lcc: bool = True,
 ):
     """
     Planar-face network contraction and boundary entry detection:
@@ -206,11 +277,19 @@ def contract_network_planar_faces(
     print(f"    - Skeleton ways (<= {skeleton_cutoff}): {len(skeleton_ways):,}")
     print(f"    - Minor ways ({skeleton_cutoff} < rank <= {minor_cutoff}): {len(minor_ways):,}")
 
-    skeleton_node_ids = set()
-    skeleton_lines = []
-    for w in skeleton_ways:
-        skeleton_node_ids.update(w["node_ids"])
-        skeleton_lines.append(LineString(w["coords"]))
+    # 1.5 Filter skeleton network: keep Largest Connected Component (LCC)
+    dropped_islands_info = []
+    if filter_lcc:
+        skeleton_ways, lcc_node_ids, dropped_islands_info = filter_largest_connected_component(
+            skeleton_ways, nodes
+        )
+        skeleton_node_ids = set(lcc_node_ids)
+    else:
+        skeleton_node_ids = set()
+        for w in skeleton_ways:
+            skeleton_node_ids.update(w["node_ids"])
+
+    skeleton_lines = [LineString(w["coords"]) for w in skeleton_ways]
 
     # 2. Polygonize the skeleton network into Planar Faces (Blocks)
     print("[*] Computing planar faces (polygonizing skeleton network)...")
@@ -440,6 +519,8 @@ def contract_network_planar_faces(
             "total_external_entries": len(external_entries),
             "total_skeleton_nodes": len(retained_skeleton_nodes),
             "cluster_radius_m": cluster_radius_m,
+            "pruned_disconnected_islands_count": len(dropped_islands_info),
+            "pruned_islands": dropped_islands_info,
         },
         "skeleton_nodes": retained_skeleton_nodes,
         "skeleton_ways": [
@@ -686,6 +767,11 @@ def main():
         help="Clustering radius in meters for external entry corridors to merge dual-carriageways (default: 180m)."
     )
     parser.add_argument(
+        "--keep-all-components",
+        action="store_true",
+        help="Disable LCC filtering and keep all disconnected islands (default: False, only keep largest connected component)."
+    )
+    parser.add_argument(
         "--plot-preview", "-p",
         action="store_true",
         help="Render and save high-resolution visual preview PNG"
@@ -727,6 +813,7 @@ def main():
         minor_cutoff=args.minor_level,
         cluster_radius_m=args.cluster_radius,
         entry_cluster_radius_m=args.entry_cluster_radius,
+        filter_lcc=(not args.keep_all_components),
     )
 
     print(f"[*] Saving contracted graph -> {output_file}...")
