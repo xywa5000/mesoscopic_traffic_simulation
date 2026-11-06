@@ -125,7 +125,21 @@ Wynik:
 * Struktura grafu zapisywana w `data/processed/wroclaw_contracted_tertiary_residential.json` (dla silnika C++).
 * Podgląd wizualny z zaznaczonymi super-węzłami i łącznikami w `data/outputs/wroclaw_contracted_tertiary_residential_preview.png`.
 
-### 5. Uruchamianie testów
+### 5. Generowanie szablonu parametrów generowania ruchu (Popyt / Źródła)
+
+Aby umożliwić ręczne definiowanie natężenia ruchu wchodzącego do symulacji (zarówno z zewnątrz miasta, jak i z poszczególnych kwartałów osiedlowych), skrypt generuje czytelny plik konfiguracyjny (JSON lub YAML):
+
+```bash
+# Wygenerowanie pustego szablonu (z zerami) w formacie JSON:
+python scripts/data_prep/generate_demand_template.py
+
+# Wygenerowanie szablonu w czytelnym formacie YAML z podpowiedziami heurystycznymi:
+python scripts/data_prep/generate_demand_template.py --format yaml --preset-heuristic
+```
+
+Każdy węzeł źródłowy w pliku posiada czytelne etykiety (sektor miasta, dzielnica, odległość od Rynku, długość ulic osiedlowych w km) oraz dedykowane pole `input_vehicles_per_hour` do wpisania natężenia ruchu.
+
+### 6. Uruchamianie testów
 
 - **Python (pytest)**:
   ```bash
