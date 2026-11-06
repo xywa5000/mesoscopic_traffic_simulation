@@ -40,10 +40,10 @@ DEFAULT_NETWORK_JSON = (
     PROJECT_ROOT / "data" / "processed" / "wroclaw_contracted_tertiary_residential.json"
 )
 DEFAULT_OUTPUT_JSON = (
-    PROJECT_ROOT / "experiments" / "base_scenarios" / "traffic_generation_input.json"
+    PROJECT_ROOT / "data" / "processed" / "traffic_generation_template.json"
 )
 DEFAULT_OUTPUT_YAML = (
-    PROJECT_ROOT / "experiments" / "base_scenarios" / "traffic_generation_input.yaml"
+    PROJECT_ROOT / "data" / "processed" / "traffic_generation_template.yaml"
 )
 
 # Coordinates of Wrocław City Center (Rynek / Town Hall)
@@ -235,7 +235,7 @@ def main():
         "--output", "-o",
         type=Path,
         default=None,
-        help="Output template file path (defaults to experiments/base_scenarios/traffic_generation_input.[json|yaml])"
+        help="Output template file path (defaults to data/processed/traffic_generation_template.[json|yaml])"
     )
     parser.add_argument(
         "--format", "-f",

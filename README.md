@@ -127,7 +127,7 @@ Wynik:
 
 ### 5. Generowanie szablonu parametrów generowania ruchu (Popyt / Źródła)
 
-Aby umożliwić ręczne definiowanie natężenia ruchu wchodzącego do symulacji (zarówno z zewnątrz miasta, jak i z poszczególnych kwartałów osiedlowych), skrypt generuje czytelny plik konfiguracyjny (JSON lub YAML):
+Aby umożliwić ręczne definiowanie natężenia ruchu wchodzącego do symulacji (zarówno z zewnątrz miasta, jak i z poszczególnych kwartałów osiedlowych), skrypt generuje czytelny plik szablonu (JSON lub YAML) w katalogu `data/processed/`:
 
 ```bash
 # Wygenerowanie pustego szablonu (z zerami) w formacie JSON:
@@ -137,7 +137,7 @@ python scripts/data_prep/generate_demand_template.py
 python scripts/data_prep/generate_demand_template.py --format yaml --preset-heuristic
 ```
 
-Każdy węzeł źródłowy w pliku posiada czytelne etykiety (sektor miasta, dzielnica, odległość od Rynku, długość ulic osiedlowych w km) oraz dedykowane pole `input_vehicles_per_hour` do wpisania natężenia ruchu.
+Pliki trafiają do `data/processed/traffic_generation_template.[json|yaml]`. Każdy węzeł źródłowy posiada etykietę `map_id` (`E1..E46` lub `C1..C389`) odpowiadającą mapie, opis sektora oraz pole `input_vehicles_per_hour`. Po uzupełnieniu parametrów gotowy plik przenosi się do `experiments/base_scenarios/` jako skonfigurowany scenariusz badawczy.
 
 ### 6. Uruchamianie testów
 
