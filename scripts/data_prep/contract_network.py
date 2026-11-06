@@ -161,6 +161,8 @@ def load_network_from_pbf(pbf_path: Path, max_rank: int):
             if len(coords) >= 2:
                 self.ways.append({
                     "id": w.id,
+                    "name": w.tags.get("name"),
+                    "ref": w.tags.get("ref"),
                     "highway": hw,
                     "rank": matched_rank,
                     "node_ids": node_ids,
@@ -266,7 +268,9 @@ def contract_network_planar_faces(
 
         rep_point = face.representative_point()
         c_lon, c_lat = rep_point.x, rep_point.y
-        centroid_id = f"centroid_face_{face_idx}"
+        centroid_idx = len(contracted_centroids) + 1
+        centroid_id = f"centroid_{centroid_idx}"
+        short_id = f"C{centroid_idx}"
 
         total_len = sum(
             haversine_distance(c[k][0], c[k][1], c[k + 1][0], c[k + 1][1])
@@ -275,11 +279,24 @@ def contract_network_planar_faces(
             for k in range(len(c) - 1)
         )
 
+        # Collect unique street names of skeleton ways connected to gateways
+        seen_names = set()
+        gw_street_names = []
+        for gw_nid in deduped_gateways:
+            for w in skeleton_ways:
+                if gw_nid in w["node_ids"]:
+                    nm = w.get("name")
+                    if nm and nm not in seen_names:
+                        seen_names.add(nm)
+                        gw_street_names.append(nm)
+
         contracted_centroids.append({
             "id": centroid_id,
+            "short_id": short_id,
             "lon": c_lon,
             "lat": c_lat,
             "type": "face_centroid",
+            "bounding_streets": sorted(gw_street_names),
             "internal_ways_count": len(f_ways),
             "internal_road_length_m": round(total_len, 2),
             "gateway_count": len(deduped_gateways),
@@ -335,14 +352,17 @@ def contract_network_planar_faces(
 
                 p_lon = sum(p[0] for p in valid_pts) / len(valid_pts)
                 p_lat = sum(p[1] for p in valid_pts) / len(valid_pts)
-                p_cid = f"centroid_periph_{p_comp_idx}"
-                p_comp_idx += 1
+                centroid_idx = len(contracted_centroids) + 1
+                p_cid = f"centroid_{centroid_idx}"
+                p_short_id = f"C{centroid_idx}"
 
                 contracted_centroids.append({
                     "id": p_cid,
+                    "short_id": p_short_id,
                     "lon": p_lon,
                     "lat": p_lat,
                     "type": "peripheral_centroid",
+                    "bounding_streets": [],
                     "internal_ways_count": 0,
                     "internal_road_length_m": 0.0,
                     "gateway_count": len(deduped_gw),
@@ -381,18 +401,25 @@ def contract_network_planar_faces(
     for i, corr in enumerate(corridors):
         primary_nid = corr["primary_node_id"]
         entry_hw = "arterial"
+        entry_name = None
+        entry_ref = None
         for w in skeleton_ways:
             if primary_nid in (w["node_ids"][0], w["node_ids"][-1]):
                 entry_hw = w["highway"]
+                entry_name = w.get("name")
+                entry_ref = w.get("ref")
                 break
 
         external_entries.append({
             "id": f"external_entry_{i + 1}",
+            "short_id": f"E{i + 1}",
             "node_id": primary_nid,
             "node_ids": corr["node_ids"],
             "lon": corr["lon"],
             "lat": corr["lat"],
             "highway": entry_hw,
+            "name": entry_name,
+            "ref": entry_ref,
             "type": "external_boundary_entry",
         })
 
@@ -418,6 +445,8 @@ def contract_network_planar_faces(
         "skeleton_ways": [
             {
                 "id": w["id"],
+                "name": w.get("name"),
+                "ref": w.get("ref"),
                 "highway": w["highway"],
                 "rank": w["rank"],
                 "node_ids": w["node_ids"],
@@ -436,127 +465,184 @@ def contract_network_planar_faces(
 
 
 def plot_contracted_preview(simplified_graph: dict, output_path: Path):
-    """Renders a visualization of the contracted network with marked centroids and entry points."""
+    """
+    Renders TWO visualizations:
+    1. Clean preview (lines, connectors, centroids, entry gates).
+    2. Labeled preview with IDs (C1..C389 for centroids, E1..E46 for external entries).
+    """
     import matplotlib
     if not os.environ.get("DISPLAY"):
         matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.collections import LineCollection
     from matplotlib.lines import Line2D
-
-    print(f"[*] Rendering contracted network preview -> {output_path}...")
-    fig, ax = plt.subplots(figsize=(16, 16), facecolor="#0e0e0e")
-    ax.set_facecolor("#0e0e0e")
+    import matplotlib.patheffects as patheffects
 
     meta = simplified_graph["metadata"]
+    centroids = simplified_graph["centroids"]
+    entries = simplified_graph.get("external_entries", [])
+    gateways = simplified_graph.get("internal_gateways", [])
+    ways = simplified_graph["skeleton_ways"]
+    connectors = simplified_graph["connectors"]
 
-    # 1. Skeleton ways (Arterial network)
-    skeleton_lines = [w["coords"] for w in simplified_graph["skeleton_ways"]]
-    lc_skeleton = LineCollection(
-        skeleton_lines,
-        colors="#3a86ff",
-        linewidths=1.1,
-        alpha=0.85,
-        zorder=2,
+    labeled_path = output_path.with_name(
+        output_path.stem.replace("_preview", "") + "_labeled.png"
     )
-    ax.add_collection(lc_skeleton)
 
-    # 2. Radial centroid connectors (Clean dashed lines)
-    connector_lines = [c["coords"] for c in simplified_graph["connectors"]]
-    lc_connectors = LineCollection(
-        connector_lines,
-        colors="#ffbe0b",
-        linewidths=0.8,
-        linestyles="--",
-        alpha=0.75,
-        zorder=3,
-    )
-    ax.add_collection(lc_connectors)
+    for labeled, target_path in [(False, output_path), (True, labeled_path)]:
+        print(f"[*] Rendering {'LABELED' if labeled else 'CLEAN'} preview -> {target_path}...")
+        fig, ax = plt.subplots(figsize=(18, 18), facecolor="#0c0c0c")
+        ax.set_facecolor("#0c0c0c")
 
-    # 3. Internal Gateways on the skeleton (Wjazdy z osiedli na drogi nadrzędne)
-    gw_lons = [g["lon"] for g in simplified_graph.get("internal_gateways", [])]
-    gw_lats = [g["lat"] for g in simplified_graph.get("internal_gateways", [])]
-    if gw_lons:
-        ax.scatter(
-            gw_lons,
-            gw_lats,
-            color="#ffbe0b",
-            s=12,
-            alpha=0.85,
-            zorder=4,
-            edgecolors="#1a1a1a",
-            linewidths=0.3,
+        # 1. Skeleton ways (Arterial network)
+        skeleton_lines = [w["coords"] for w in ways]
+        lc_skeleton = LineCollection(
+            skeleton_lines,
+            colors="#2f70e0",
+            linewidths=1.05,
+            alpha=0.8,
+            zorder=2,
+        )
+        ax.add_collection(lc_skeleton)
+
+        # 2. Radial centroid connectors (Clean dashed lines)
+        connector_lines = [c["coords"] for c in connectors]
+        lc_connectors = LineCollection(
+            connector_lines,
+            colors="#e0a000",
+            linewidths=0.75,
+            linestyles="--",
+            alpha=0.68,
+            zorder=3,
+        )
+        ax.add_collection(lc_connectors)
+
+        # 3. Internal Gateways on the skeleton
+        gw_lons = [g["lon"] for g in gateways]
+        gw_lats = [g["lat"] for g in gateways]
+        if gw_lons:
+            ax.scatter(
+                gw_lons,
+                gw_lats,
+                color="#ffbe0b",
+                s=9,
+                alpha=0.8,
+                zorder=4,
+                edgecolors="none",
+            )
+
+        if not labeled:
+            # Clean dots
+            c_lons = [c["lon"] for c in centroids]
+            c_lats = [c["lat"] for c in centroids]
+            ax.scatter(
+                c_lons,
+                c_lats,
+                color="#ff006e",
+                s=24,
+                alpha=0.95,
+                zorder=5,
+                edgecolors="white",
+                linewidths=0.5,
+            )
+
+            ext_lons = [e["lon"] for e in entries]
+            ext_lats = [e["lat"] for e in entries]
+            if ext_lons:
+                ax.scatter(
+                    ext_lons,
+                    ext_lats,
+                    color="#00f5d4",
+                    s=65,
+                    alpha=1.0,
+                    zorder=6,
+                    edgecolors="white",
+                    linewidths=1.2,
+                )
+        else:
+            # Labeled version: small markers + text labels
+            c_lons = [c["lon"] for c in centroids]
+            c_lats = [c["lat"] for c in centroids]
+            ax.scatter(c_lons, c_lats, color="#ff006e", s=18, alpha=0.75, zorder=5)
+
+            ext_lons = [e["lon"] for e in entries]
+            ext_lats = [e["lat"] for e in entries]
+            if ext_lons:
+                ax.scatter(ext_lons, ext_lats, color="#00f5d4", s=45, alpha=0.85, zorder=6)
+
+            # Draw centroid labels (C1..C389)
+            stroke = [patheffects.withStroke(linewidth=2.0, foreground="#0c0c0c")]
+            for idx, c in enumerate(centroids):
+                short_id = c.get("short_id", f"C{idx + 1}")
+                ax.text(
+                    c["lon"], c["lat"],
+                    short_id,
+                    color="#ff66a3",
+                    fontsize=5.5,
+                    fontweight="bold",
+                    ha="center", va="center",
+                    zorder=7,
+                    path_effects=stroke,
+                )
+
+            # Draw external entry labels (E1..E46)
+            ext_stroke = [patheffects.withStroke(linewidth=2.5, foreground="#0c0c0c")]
+            for idx, e in enumerate(entries):
+                short_id = e.get("short_id", f"E{idx + 1}")
+                ax.text(
+                    e["lon"], e["lat"],
+                    short_id,
+                    color="#00f5d4",
+                    fontsize=8.5,
+                    fontweight="heavy",
+                    ha="center", va="center",
+                    zorder=8,
+                    path_effects=ext_stroke,
+                    bbox=dict(boxstyle="round,pad=0.2", facecolor="#0c0c0c", edgecolor="#00f5d4", linewidth=1.0, alpha=0.92),
+                )
+
+        ax.autoscale()
+        ax.set_aspect("equal", adjustable="datalim")
+
+        title_suffix = " [Z IDENTYFIKATORAMI / LABELED]" if labeled else " [PODGLĄD CZYSTY]"
+        ax.set_title(
+            f"Wrocław Contracted Traffic Network{title_suffix}\n"
+            f"Centroids: {len(centroids):,} (C1–C{len(centroids)}) | "
+            f"External Corridors: {len(entries):,} (E1–E{len(entries)})",
+            color="white",
+            fontsize=15,
+            pad=16,
+            fontweight="bold",
+        )
+        ax.tick_params(colors="gray", labelsize=9)
+        for spine in ax.spines.values():
+            spine.set_color("#252525")
+        ax.grid(True, color="#181818", linestyle="--", linewidth=0.5, alpha=0.5)
+        ax.set_xlabel("Longitude (°E)", color="gray", fontsize=10)
+        ax.set_ylabel("Latitude (°N)", color="gray", fontsize=10)
+
+        legend_handles = [
+            Line2D([0], [0], color="#2f70e0", lw=1.5, label=f"Szkielet nadrzędny (<= {meta['skeleton_level']})"),
+            Line2D([0], [0], color="#e0a000", lw=1.2, linestyle="--", label="Łączniki promieniowe (Radial Connectors)"),
+            Line2D([0], [0], marker="o", color="#ff006e", lw=0, markersize=7, label=f"Centroid osiedla (C1–C{len(centroids)})"),
+            Line2D([0], [0], marker="o", color="#ffbe0b", lw=0, markersize=3.5, label="Wloty z osiedla na szkielet (Internal Gateways)"),
+            Line2D([0], [0], marker="o", color="#00f5d4", markeredgecolor="white", lw=0, markersize=8, label=f"Wjazdy zewnętrzne (E1–E{len(entries)})"),
+        ]
+        ax.legend(
+            handles=legend_handles,
+            loc="upper left",
+            facecolor="#141414",
+            edgecolor="#333333",
+            labelcolor="white",
+            fontsize=9.5,
+            framealpha=0.95,
         )
 
-    # 4. Face Centroid Super-Nodes (Zagregowane kwartały - 1 na ścianę)
-    c_lons = [c["lon"] for c in simplified_graph["centroids"]]
-    c_lats = [c["lat"] for c in simplified_graph["centroids"]]
-    ax.scatter(
-        c_lons,
-        c_lats,
-        color="#ff006e",
-        s=26,
-        alpha=0.95,
-        zorder=5,
-        edgecolors="white",
-        linewidths=0.5,
-    )
-
-    # 5. External Map Entry Gates (Wjazdy zewnętrzne na naszą mapę)
-    ext_lons = [e["lon"] for e in simplified_graph.get("external_entries", [])]
-    ext_lats = [e["lat"] for e in simplified_graph.get("external_entries", [])]
-    if ext_lons:
-        ax.scatter(
-            ext_lons,
-            ext_lats,
-            color="#00f5d4",
-            s=65,
-            alpha=1.0,
-            zorder=6,
-            edgecolors="white",
-            linewidths=1.2,
-        )
-
-    ax.autoscale()
-    ax.set_aspect("equal", adjustable="datalim")
-
-    ax.set_title(
-        f"Wrocław Contracted Network (Planar Faces & Entry Gates)\n"
-        f"Centroids: {meta['total_centroids']:,} | Internal Gateways: {meta['total_internal_gateways']:,} | "
-        f"External Map Entries: {meta.get('total_external_entries', 0):,}",
-        color="white",
-        fontsize=14,
-        pad=15,
-        fontweight="bold",
-    )
-    ax.tick_params(colors="gray", labelsize=9)
-    for spine in ax.spines.values():
-        spine.set_color("#2a2a2a")
-    ax.grid(True, color="#1c1c1c", linestyle="--", linewidth=0.5, alpha=0.5)
-    ax.set_xlabel("Longitude (°E)", color="gray", fontsize=10)
-    ax.set_ylabel("Latitude (°N)", color="gray", fontsize=10)
-
-    legend_handles = [
-        Line2D([0], [0], color="#3a86ff", lw=1.5, label=f"Szkielet nadrzędny (<= {meta['skeleton_level']})"),
-        Line2D([0], [0], color="#ffbe0b", lw=1.2, linestyle="--", label="Łączniki promieniowe (Radial Connectors)"),
-        Line2D([0], [0], marker="o", color="#ff006e", lw=0, markersize=7, label="Centroid osiedla (1 na kwartał)"),
-        Line2D([0], [0], marker="o", color="#ffbe0b", lw=0, markersize=4, label="Wloty z osiedla na szkielet (Internal Gateways)"),
-        Line2D([0], [0], marker="o", color="#00f5d4", markeredgecolor="white", lw=0, markersize=8, label="Wjazdy zewnętrzne na mapę (External Entry Gates)"),
-    ]
-    ax.legend(
-        handles=legend_handles,
-        loc="upper left",
-        facecolor="#161616",
-        edgecolor="#333333",
-        labelcolor="white",
-        fontsize=9,
-        framealpha=0.94,
-    )
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    plt.tight_layout()
-    plt.savefig(output_path, dpi=300, facecolor=fig.get_facecolor(), edgecolor="none")
-    print(f"[+] Preview saved successfully: {output_path}")
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        plt.tight_layout()
+        plt.savefig(target_path, dpi=300, facecolor=fig.get_facecolor(), edgecolor="none")
+        plt.close(fig)
+        print(f"[+] Preview saved successfully: {target_path}")
 
 
 def main():
