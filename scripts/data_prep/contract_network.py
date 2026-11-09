@@ -228,13 +228,24 @@ def load_network_from_pbf(pbf_path: Path, max_rank: int):
                 except osmium.InvalidLocationError:
                     pass
 
+            is_bridge = False
+            br = w.tags.get("bridge")
+            if br and br not in ("no", "none", "0"):
+                is_bridge = True
+            name = w.tags.get("name")
+            if name and any(name.strip().lower().startswith(p) for p in ["most ", "mosty ", "estakada ", "wiadukt ", "kładka "]):
+                is_bridge = True
+            if w.tags.get("man_made") == "bridge":
+                is_bridge = True
+
             if len(coords) >= 2:
                 self.ways.append({
                     "id": w.id,
-                    "name": w.tags.get("name"),
+                    "name": name,
                     "ref": w.tags.get("ref"),
                     "highway": hw,
                     "rank": matched_rank,
+                    "is_bridge": is_bridge,
                     "node_ids": node_ids,
                     "coords": coords,
                 })
@@ -327,11 +338,13 @@ def contract_network_planar_faces(
 
     print(f"[*] Assigned minor streets to {len(face_minor_ways):,} distinct urban faces.")
 
-    # 5. Build ONE Centroid per Face + Clustered Gateways
+    # 5. Build Centroids per Face + Clustered Gateways (Approach 2: River / Bridge Bisection)
+    skel_tree = STRtree(skeleton_lines)
     contracted_centroids = []
     connector_edges = []
     retained_skeleton_nodes = {nid: nodes[nid] for nid in skeleton_node_ids if nid in nodes}
     internal_gateway_nodes = set()
+    split_faces_count = 0
 
     for face_idx, f_ways in face_minor_ways.items():
         face = valid_faces[face_idx]
@@ -341,58 +354,181 @@ def contract_network_planar_faces(
         if not raw_gateways:
             continue
 
-        deduped_gateways = cluster_gateways(raw_gateways, nodes, cluster_radius_m=cluster_radius_m)
-        if not deduped_gateways:
-            continue
+        # Check if the boundary of this face contains bridges (e.g. crossing Odra, Oława, Widawa, Ślęza)
+        cands = skel_tree.query(face.exterior)
+        boundary_ways = []
+        for c_i in cands:
+            bw = skeleton_ways[c_i]
+            if face.exterior.intersection(skeleton_lines[c_i]).length > 1e-6:
+                boundary_ways.append(bw)
 
-        rep_point = face.representative_point()
-        c_lon, c_lat = rep_point.x, rep_point.y
-        centroid_idx = len(contracted_centroids) + 1
-        centroid_id = f"centroid_{centroid_idx}"
-        short_id = f"C{centroid_idx}"
+        has_bridge = any(bw.get("is_bridge", False) for bw in boundary_ways)
+        sub_clusters = []
 
-        total_len = sum(
-            haversine_distance(c[k][0], c[k][1], c[k + 1][0], c[k + 1][1])
-            for w in f_ways
-            for c in [w["coords"]]
-            for k in range(len(c) - 1)
-        )
+        if has_bridge:
+            # Build local bank graph: minor ways + non-bridge skeleton boundary segments
+            local_adj = defaultdict(set)
+            for w in f_ways:
+                nids = w["node_ids"]
+                for i in range(len(nids) - 1):
+                    local_adj[nids[i]].add(nids[i + 1])
+                    local_adj[nids[i + 1]].add(nids[i])
 
-        # Collect unique street names of skeleton ways connected to gateways
-        seen_names = set()
-        gw_street_names = []
-        for gw_nid in deduped_gateways:
-            for w in skeleton_ways:
-                if gw_nid in w["node_ids"]:
-                    nm = w.get("name")
-                    if nm and nm not in seen_names:
-                        seen_names.add(nm)
-                        gw_street_names.append(nm)
+            for bw in boundary_ways:
+                if not bw.get("is_bridge", False):
+                    nids = bw["node_ids"]
+                    for i in range(len(nids) - 1):
+                        local_adj[nids[i]].add(nids[i + 1])
+                        local_adj[nids[i + 1]].add(nids[i])
 
-        contracted_centroids.append({
-            "id": centroid_id,
-            "short_id": short_id,
-            "lon": c_lon,
-            "lat": c_lat,
-            "type": "face_centroid",
-            "bounding_streets": sorted(gw_street_names),
-            "internal_ways_count": len(f_ways),
-            "internal_road_length_m": round(total_len, 2),
-            "gateway_count": len(deduped_gateways),
-            "gateway_node_ids": deduped_gateways,
-        })
+            l_visited = set()
+            for start in local_adj:
+                if start not in l_visited:
+                    c = set()
+                    q = [start]
+                    l_visited.add(start)
+                    while q:
+                        curr = q.pop()
+                        c.add(curr)
+                        for nbr in local_adj[curr]:
+                            if nbr not in l_visited:
+                                l_visited.add(nbr)
+                                q.append(nbr)
 
-        for gw_nid in deduped_gateways:
-            internal_gateway_nodes.add(gw_nid)
-            gw_lon, gw_lat = nodes[gw_nid]
-            dist = haversine_distance(c_lon, c_lat, gw_lon, gw_lat)
-            connector_edges.append({
-                "from": centroid_id,
-                "to": gw_nid,
-                "length_m": round(dist, 2),
-                "highway": "centroid_connector",
-                "coords": [(c_lon, c_lat), (gw_lon, gw_lat)],
+                    c_m_nodes = c.intersection(internal_nids)
+                    c_gws = c.intersection(skeleton_node_ids)
+                    if c_m_nodes and c_gws:
+                        c_deduped_gws = cluster_gateways(list(c_gws), nodes, cluster_radius_m=cluster_radius_m)
+                        if c_deduped_gws:
+                            c_ways = [w for w in f_ways if any(nid in c_m_nodes for nid in w["node_ids"])]
+                            sub_clusters.append({
+                                "minor_ways": c_ways,
+                                "minor_nodes": c_m_nodes,
+                                "gateways": c_deduped_gws,
+                            })
+
+        if len(sub_clusters) > 1:
+            split_faces_count += 1
+            # Multiple bank clusters (e.g. North bank vs South bank)
+            for sc in sub_clusters:
+                sc_minor_nodes = sc["minor_nodes"]
+                sc_gws = sc["gateways"]
+                sc_ways = sc["minor_ways"]
+
+                # Centroid position: center of gravity of minor road nodes on this bank
+                valid_sc_pts = [nodes[nid] for nid in sc_minor_nodes if nid in nodes]
+                if valid_sc_pts:
+                    c_lon = sum(p[0] for p in valid_sc_pts) / len(valid_sc_pts)
+                    c_lat = sum(p[1] for p in valid_sc_pts) / len(valid_sc_pts)
+                    if not face.contains(Point(c_lon, c_lat)):
+                        # Fallback to the minor node closest to the center of gravity
+                        best_p = min(
+                            valid_sc_pts,
+                            key=lambda p: (p[0] - c_lon)**2 + (p[1] - c_lat)**2
+                        )
+                        c_lon, c_lat = best_p[0], best_p[1]
+                else:
+                    rep_point = face.representative_point()
+                    c_lon, c_lat = rep_point.x, rep_point.y
+
+                centroid_idx = len(contracted_centroids) + 1
+                centroid_id = f"centroid_{centroid_idx}"
+                short_id = f"C{centroid_idx}"
+
+                total_len = sum(
+                    haversine_distance(c[k][0], c[k][1], c[k + 1][0], c[k + 1][1])
+                    for w in sc_ways
+                    for c in [w["coords"]]
+                    for k in range(len(c) - 1)
+                )
+
+                seen_names = set()
+                gw_street_names = []
+                for gw_nid in sc_gws:
+                    for w in skeleton_ways:
+                        if gw_nid in w["node_ids"]:
+                            nm = w.get("name")
+                            if nm and nm not in seen_names:
+                                seen_names.add(nm)
+                                gw_street_names.append(nm)
+
+                contracted_centroids.append({
+                    "id": centroid_id,
+                    "short_id": short_id,
+                    "lon": c_lon,
+                    "lat": c_lat,
+                    "type": "face_centroid",
+                    "bounding_streets": sorted(gw_street_names),
+                    "internal_ways_count": len(sc_ways),
+                    "internal_road_length_m": round(total_len, 2),
+                    "gateway_count": len(sc_gws),
+                    "gateway_node_ids": sc_gws,
+                })
+
+                for gw_nid in sc_gws:
+                    internal_gateway_nodes.add(gw_nid)
+                    gw_lon, gw_lat = nodes[gw_nid]
+                    dist = haversine_distance(c_lon, c_lat, gw_lon, gw_lat)
+                    connector_edges.append({
+                        "from": centroid_id,
+                        "to": gw_nid,
+                        "length_m": round(dist, 2),
+                        "highway": "centroid_connector",
+                        "coords": [(c_lon, c_lat), (gw_lon, gw_lat)],
+                    })
+        else:
+            # Single centroid (normal face or minor streets only present on one bank)
+            deduped_gateways = cluster_gateways(raw_gateways, nodes, cluster_radius_m=cluster_radius_m)
+            if not deduped_gateways:
+                continue
+
+            rep_point = face.representative_point()
+            c_lon, c_lat = rep_point.x, rep_point.y
+            centroid_idx = len(contracted_centroids) + 1
+            centroid_id = f"centroid_{centroid_idx}"
+            short_id = f"C{centroid_idx}"
+
+            total_len = sum(
+                haversine_distance(c[k][0], c[k][1], c[k + 1][0], c[k + 1][1])
+                for w in f_ways
+                for c in [w["coords"]]
+                for k in range(len(c) - 1)
+            )
+
+            seen_names = set()
+            gw_street_names = []
+            for gw_nid in deduped_gateways:
+                for w in skeleton_ways:
+                    if gw_nid in w["node_ids"]:
+                        nm = w.get("name")
+                        if nm and nm not in seen_names:
+                            seen_names.add(nm)
+                            gw_street_names.append(nm)
+
+            contracted_centroids.append({
+                "id": centroid_id,
+                "short_id": short_id,
+                "lon": c_lon,
+                "lat": c_lat,
+                "type": "face_centroid",
+                "bounding_streets": sorted(gw_street_names),
+                "internal_ways_count": len(f_ways),
+                "internal_road_length_m": round(total_len, 2),
+                "gateway_count": len(deduped_gateways),
+                "gateway_node_ids": deduped_gateways,
             })
+
+            for gw_nid in deduped_gateways:
+                internal_gateway_nodes.add(gw_nid)
+                gw_lon, gw_lat = nodes[gw_nid]
+                dist = haversine_distance(c_lon, c_lat, gw_lon, gw_lat)
+                connector_edges.append({
+                    "from": centroid_id,
+                    "to": gw_nid,
+                    "length_m": round(dist, 2),
+                    "highway": "centroid_connector",
+                    "coords": [(c_lon, c_lat), (gw_lon, gw_lat)],
+                })
 
     # 6. Handle peripheral unassigned roads
     if unassigned_minor_ways:
@@ -504,6 +640,7 @@ def contract_network_planar_faces(
 
     print(f"\n[+] True Planar Contraction Summary:")
     print(f"    - Unique Centroid Super-Nodes created: {len(contracted_centroids):,}")
+    print(f"    - Faces bisected across river bridges (Approach 2): {split_faces_count:,}")
     print(f"    - Internal Gateway Nodes (wloty z osiedli): {len(internal_gateway_nodes):,}")
     print(f"    - Clean Radial Connectors created: {len(connector_edges):,}")
     print(f"    - External Map Entry Gates on ALL boundary roads: {len(external_entries):,}")
@@ -514,6 +651,7 @@ def contract_network_planar_faces(
             "minor_level": minor_cutoff,
             "total_skeleton_ways": len(skeleton_ways),
             "total_centroids": len(contracted_centroids),
+            "split_faces_across_bridges_count": split_faces_count,
             "total_internal_gateways": len(internal_gateway_nodes),
             "total_connectors": len(connector_edges),
             "total_external_entries": len(external_entries),
@@ -530,6 +668,7 @@ def contract_network_planar_faces(
                 "ref": w.get("ref"),
                 "highway": w["highway"],
                 "rank": w["rank"],
+                "is_bridge": w.get("is_bridge", False),
                 "node_ids": w["node_ids"],
                 "coords": w["coords"],
             }
