@@ -114,7 +114,11 @@ Dostępne poziomy odcięcia:
 
 ### 4. Kontrakcja topologiczna grafu (Super-nodes / Centroids)
 
-Zamiast prostego usuwania ulic osiedlowych, algorytm agreguje kwartały/kieszenie osiedlowe otoczone przez drogi wyższej klasy do pojedynczych wierzchołków (`centroids`) połączonych łącznikami wirtualnymi (`connectors`) z punktami wlotowymi do szkieletu:
+Zamiast prostego usuwania ulic osiedlowych, algorytm agreguje kwartały/kieszenie osiedlowe otoczone przez drogi wyższej klasy do pojedynczych wierzchołków (`centroids`) połączonych łącznikami wirtualnymi (`connectors`) z punktami wlotowymi do szkieletu (`gateways`):
+
+* **Topologiczny podział wzdłuż rzek i barier wodnych (Podejście 2)**: Kwartały przecięte mostami (np. Odra, Oława, Widawa, Ślęza) są dzielone na niezależne pod-centroidy dla każdego brzegu, co uniemożliwia nierealistyczną „teleportację” pojazdów nad rzekami i odtwarza wąskie gardła na mostach.
+* **Analiza spójności (LCC)**: Automatyczne odrzucanie niespójnych wysp peryferyjnych (np. odciętych pętli pod autostradą A4).
+* **Filtr korytarzy wjazdowych z zewnątrz (`external_entries`)**: Wykrywanie rzeczywistych punktów wlotowych na obrzeżach obszaru symulacji z filtrem odległości od krawędzi BBoxa (`--max-entry-border-dist`, domyślnie 1500 m) odsiewającym ślepe zaułki wewnątrz miasta.
 
 ```bash
 # Uproszczenie sieci: szkielet do poziomu tertiary, zwijanie uliczek osiedlowych (residential)
@@ -123,7 +127,8 @@ python scripts/data_prep/contract_network.py --skeleton-level tertiary --minor-l
 
 Wynik:
 * Struktura grafu zapisywana w `data/processed/wroclaw_contracted_tertiary_residential.json` (dla silnika C++).
-* Podgląd wizualny z zaznaczonymi super-węzłami i łącznikami w `data/outputs/wroclaw_contracted_tertiary_residential_preview.png`.
+* Czysty podgląd wizualny w `data/outputs/wroclaw_contracted_tertiary_residential_preview.png`.
+* Podgląd z identyfikatorami (`C1..Cn`, `E1..En`) w `data/outputs/wroclaw_contracted_tertiary_residential_labeled.png`.
 
 ### 5. Generowanie szablonu parametrów generowania ruchu (Popyt / Źródła)
 

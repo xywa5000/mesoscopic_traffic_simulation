@@ -264,6 +264,7 @@ def contract_network_planar_faces(
     minor_cutoff: str = "residential",
     cluster_radius_m: float = 45.0,
     entry_cluster_radius_m: float = 180.0,
+    max_entry_border_dist_m: float = 1500.0,
     filter_lcc: bool = True,
 ):
     """
@@ -597,7 +598,9 @@ def contract_network_planar_faces(
                     })
 
     # 7. Identify External Map Entry Corridors (Wjazdy na mapę z zewnątrz)
-    # Every terminal endpoint (degree == 1 in the skeleton network) is an entry/exit to the simulation.
+    # Terminal endpoints (degree == 1 in the skeleton network) situated on or near the map boundary
+    # are external entries/exits to the simulation. Internal dead ends (e.g. cul-de-sacs, ramps transitioning
+    # to residential/service streets) located deep in the city are filtered out.
     skeleton_deg = defaultdict(set)
     for w in skeleton_ways:
         nids = w["node_ids"]
@@ -605,10 +608,26 @@ def contract_network_planar_faces(
             skeleton_deg[nids[i]].add(nids[i + 1])
             skeleton_deg[nids[i + 1]].add(nids[i])
 
-    all_deg1_nids = [
-        nid for nid in skeleton_node_ids
-        if len(skeleton_deg[nid]) == 1 and nid in nodes
-    ]
+    skel_lons = [nodes[nid][0] for nid in skeleton_node_ids if nid in nodes]
+    skel_lats = [nodes[nid][1] for nid in skeleton_node_ids if nid in nodes]
+    min_lon, max_lon = min(skel_lons), max(skel_lons)
+    min_lat, max_lat = min(skel_lats), max(skel_lats)
+
+    all_deg1_nids = []
+    ignored_internal_cul_de_sacs = 0
+    for nid in skeleton_node_ids:
+        if len(skeleton_deg[nid]) == 1 and nid in nodes:
+            lon, lat = nodes[nid]
+            d_lon_m = min(abs(lon - min_lon), abs(lon - max_lon)) * 111320.0 * math.cos(math.radians(lat))
+            d_lat_m = min(abs(lat - min_lat), abs(lat - max_lat)) * 110574.0
+            dist_to_border_m = min(d_lon_m, d_lat_m)
+            if dist_to_border_m <= max_entry_border_dist_m:
+                all_deg1_nids.append(nid)
+            else:
+                ignored_internal_cul_de_sacs += 1
+
+    if ignored_internal_cul_de_sacs > 0:
+        print(f"[*] External Entry Filter: Ignored {ignored_internal_cul_de_sacs} internal dead-end stubs (> {max_entry_border_dist_m:.0f}m from map boundary).")
 
     # Cluster dual-carriageway lanes (up to entry_cluster_radius_m to merge S5 on north and DK35 on south)
     corridors = cluster_entry_points(all_deg1_nids, nodes, cluster_radius_m=entry_cluster_radius_m)
@@ -643,7 +662,8 @@ def contract_network_planar_faces(
     print(f"    - Faces bisected across river bridges (Approach 2): {split_faces_count:,}")
     print(f"    - Internal Gateway Nodes (wloty z osiedli): {len(internal_gateway_nodes):,}")
     print(f"    - Clean Radial Connectors created: {len(connector_edges):,}")
-    print(f"    - External Map Entry Gates on ALL boundary roads: {len(external_entries):,}")
+    print(f"    - Filtered out internal dead ends (> {max_entry_border_dist_m:.0f}m from border): {ignored_internal_cul_de_sacs:,}")
+    print(f"    - External Map Entry Gates on boundary roads: {len(external_entries):,}")
 
     return {
         "metadata": {
@@ -657,6 +677,8 @@ def contract_network_planar_faces(
             "total_external_entries": len(external_entries),
             "total_skeleton_nodes": len(retained_skeleton_nodes),
             "cluster_radius_m": cluster_radius_m,
+            "max_entry_border_dist_m": max_entry_border_dist_m,
+            "ignored_internal_cul_de_sacs_count": ignored_internal_cul_de_sacs,
             "pruned_disconnected_islands_count": len(dropped_islands_info),
             "pruned_islands": dropped_islands_info,
         },
@@ -906,6 +928,12 @@ def main():
         help="Clustering radius in meters for external entry corridors to merge dual-carriageways (default: 180m)."
     )
     parser.add_argument(
+        "--max-entry-border-dist",
+        type=float,
+        default=1500.0,
+        help="Maximum distance in meters from the map boundary for external entry points (default: 1500m). Filters out internal dead ends."
+    )
+    parser.add_argument(
         "--keep-all-components",
         action="store_true",
         help="Disable LCC filtering and keep all disconnected islands (default: False, only keep largest connected component)."
@@ -952,6 +980,7 @@ def main():
         minor_cutoff=args.minor_level,
         cluster_radius_m=args.cluster_radius,
         entry_cluster_radius_m=args.entry_cluster_radius,
+        max_entry_border_dist_m=args.max_entry_border_dist,
         filter_lcc=(not args.keep_all_components),
     )
 
