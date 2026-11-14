@@ -202,6 +202,11 @@ def load_network_from_pbf(pbf_path: Path, max_rank: int):
             super().__init__()
             self.nodes = {}
             self.ways = []
+            self.traffic_signals = set()
+
+        def node(self, n):
+            if n.tags.get("highway") == "traffic_signals":
+                self.traffic_signals.add(n.ref)
 
         def way(self, w):
             hw = w.tags.get("highway")
@@ -238,6 +243,20 @@ def load_network_from_pbf(pbf_path: Path, max_rank: int):
             if w.tags.get("man_made") == "bridge":
                 is_bridge = True
 
+            oneway = w.tags.get("oneway")
+            lanes = w.tags.get("lanes")
+            turn_lanes = w.tags.get("turn:lanes") or w.tags.get("turn:lanes:forward")
+            maxspeed = w.tags.get("maxspeed")
+            layer_tag = w.tags.get("layer")
+            layer = 0
+            if layer_tag:
+                try:
+                    layer = int(layer_tag)
+                except ValueError:
+                    layer = 1 if is_bridge else 0
+            elif is_bridge:
+                layer = 1
+
             if len(coords) >= 2:
                 self.ways.append({
                     "id": w.id,
@@ -246,6 +265,11 @@ def load_network_from_pbf(pbf_path: Path, max_rank: int):
                     "highway": hw,
                     "rank": matched_rank,
                     "is_bridge": is_bridge,
+                    "oneway": oneway,
+                    "lanes": lanes,
+                    "turn_lanes": turn_lanes,
+                    "maxspeed": maxspeed,
+                    "layer": layer,
                     "node_ids": node_ids,
                     "coords": coords,
                 })
@@ -253,8 +277,8 @@ def load_network_from_pbf(pbf_path: Path, max_rank: int):
     handler = NetworkExtractor()
     print(f"[*] Extracting network from: {pbf_path}...")
     handler.apply_file(str(pbf_path), locations=True, idx="flex_mem")
-    print(f"[+] Loaded {len(handler.ways):,} ways and {len(handler.nodes):,} nodes.")
-    return handler.nodes, handler.ways
+    print(f"[+] Loaded {len(handler.ways):,} ways, {len(handler.nodes):,} nodes, {len(handler.traffic_signals):,} traffic signals.")
+    return handler.nodes, handler.ways, handler.traffic_signals
 
 
 def contract_network_planar_faces(
@@ -266,6 +290,7 @@ def contract_network_planar_faces(
     entry_cluster_radius_m: float = 180.0,
     max_entry_border_dist_m: float = 1500.0,
     filter_lcc: bool = True,
+    traffic_signals: set = None,
 ):
     """
     Planar-face network contraction and boundary entry detection:
@@ -691,11 +716,17 @@ def contract_network_planar_faces(
                 "highway": w["highway"],
                 "rank": w["rank"],
                 "is_bridge": w.get("is_bridge", False),
+                "oneway": w.get("oneway"),
+                "lanes": w.get("lanes"),
+                "turn_lanes": w.get("turn_lanes"),
+                "maxspeed": w.get("maxspeed"),
+                "layer": w.get("layer", 0),
                 "node_ids": w["node_ids"],
                 "coords": w["coords"],
             }
             for w in skeleton_ways
         ],
+        "traffic_signals": list(traffic_signals) if traffic_signals else [],
         "centroids": contracted_centroids,
         "internal_gateways": [
             {"node_id": nid, "lon": nodes[nid][0], "lat": nodes[nid][1]}
@@ -971,7 +1002,7 @@ def main():
     )
 
     max_rank = ROAD_HIERARCHY_LEVELS[args.minor_level]["rank"]
-    nodes, ways = load_network_from_pbf(input_file, max_rank=max_rank)
+    nodes, ways, traffic_signals = load_network_from_pbf(input_file, max_rank=max_rank)
 
     simplified = contract_network_planar_faces(
         nodes=nodes,
@@ -982,6 +1013,7 @@ def main():
         entry_cluster_radius_m=args.entry_cluster_radius,
         max_entry_border_dist_m=args.max_entry_border_dist,
         filter_lcc=(not args.keep_all_components),
+        traffic_signals=traffic_signals,
     )
 
     print(f"[*] Saving contracted graph -> {output_file}...")
