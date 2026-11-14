@@ -36,8 +36,14 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-DEFAULT_NETWORK_JSON = (
+SIMULATION_NETWORK_JSON = (
+    PROJECT_ROOT / "data" / "processed" / "wroclaw_simulation_network.json"
+)
+CONTRACTED_NETWORK_JSON = (
     PROJECT_ROOT / "data" / "processed" / "wroclaw_contracted_tertiary_residential.json"
+)
+DEFAULT_NETWORK_JSON = (
+    SIMULATION_NETWORK_JSON if SIMULATION_NETWORK_JSON.exists() else CONTRACTED_NETWORK_JSON
 )
 DEFAULT_OUTPUT_JSON = (
     PROJECT_ROOT / "data" / "processed" / "traffic_generation_template.json"
@@ -109,6 +115,13 @@ def build_traffic_generation_template(network_data: dict, preset_heuristic: bool
     ext_entries = network_data.get("external_entries", [])
     centroids = network_data.get("centroids", [])
 
+    # Map of short_id / map_id -> simulation node id (if simulation network nodes are present)
+    sim_node_lookup = {
+        n.get("map_id"): n["id"]
+        for n in network_data.get("nodes", [])
+        if n.get("map_id")
+    }
+
     sources_ext = []
     for idx, e in enumerate(ext_entries):
         lon, lat = e["lon"], e["lat"]
@@ -145,9 +158,11 @@ def build_traffic_generation_template(network_data: dict, preset_heuristic: bool
             default_rate = 0.0
 
         map_id = e.get("short_id", f"E{idx + 1}")
+        sim_node_id = sim_node_lookup.get(map_id, f"ENTRY_{map_id}")
         sources_ext.append({
             "id": e["id"],
             "map_id": map_id,
+            "sim_node_id": sim_node_id,
             "category": "external_entry_corridor",
             "label": f"[{map_id}] " + label_str,
             "highway_type": hw,
@@ -186,9 +201,11 @@ def build_traffic_generation_template(network_data: dict, preset_heuristic: bool
             default_rate = 0.0
 
         map_id = c.get("short_id", f"C{idx + 1}")
+        sim_node_id = sim_node_lookup.get(map_id, f"CENTROID_{map_id}")
         sources_centroids.append({
             "id": c["id"],
             "map_id": map_id,
+            "sim_node_id": sim_node_id,
             "category": "internal_residential_centroid",
             "label": f"[{map_id}] " + label_str,
             "district": district,
