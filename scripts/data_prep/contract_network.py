@@ -328,11 +328,23 @@ def contract_network_planar_faces(
 
     skeleton_lines = [LineString(w["coords"]) for w in skeleton_ways]
 
-    # 2. Polygonize the skeleton network into Planar Faces (Blocks)
-    print("[*] Computing planar faces (polygonizing skeleton network)...")
-    merged_skeleton = unary_union(skeleton_lines)
-    faces = list(polygonize(merged_skeleton))
-    print(f"[+] Found {len(faces):,} planar faces (enclosed blocks) in the skeleton.")
+    # 2. Polygonize the urban skeleton network into Planar Faces (Blocks)
+    # Access-controlled freeways (motorway / motorway_link) are excluded from face-bounding
+    # because they are grade-separated (bridges/underpasses) and do not bound local pedestrian/urban blocks.
+    urban_skeleton_ways = [
+        w for w in skeleton_ways
+        if w.get("highway") not in ("motorway", "motorway_link")
+    ]
+    urban_skeleton_node_ids = set()
+    for w in urban_skeleton_ways:
+        urban_skeleton_node_ids.update(w["node_ids"])
+
+    urban_skeleton_lines = [LineString(w["coords"]) for w in urban_skeleton_ways]
+
+    print("[*] Computing planar faces (polygonizing urban skeleton network, excluding freeways)...")
+    merged_urban = unary_union(urban_skeleton_lines)
+    faces = list(polygonize(merged_urban))
+    print(f"[+] Found {len(faces):,} planar faces (enclosed blocks) in the urban skeleton.")
 
     valid_faces = []
     for f in faces:
@@ -365,7 +377,8 @@ def contract_network_planar_faces(
     print(f"[*] Assigned minor streets to {len(face_minor_ways):,} distinct urban faces.")
 
     # 5. Build Centroids per Face + Clustered Gateways (Approach 2: River / Bridge Bisection)
-    skel_tree = STRtree(skeleton_lines)
+    # Gateways are strictly restricted to urban roads (freeways/motorways are access-controlled!)
+    skel_tree = STRtree(urban_skeleton_lines)
     contracted_centroids = []
     connector_edges = []
     retained_skeleton_nodes = {nid: nodes[nid] for nid in skeleton_node_ids if nid in nodes}
@@ -376,7 +389,8 @@ def contract_network_planar_faces(
         face = valid_faces[face_idx]
         internal_nids = face_minor_nodes[face_idx]
 
-        raw_gateways = list(internal_nids.intersection(skeleton_node_ids))
+        # Gateways must be urban roads (primary/secondary/tertiary), NEVER freeways/motorways!
+        raw_gateways = list(internal_nids.intersection(urban_skeleton_node_ids))
         if not raw_gateways:
             continue
 
@@ -384,8 +398,8 @@ def contract_network_planar_faces(
         cands = skel_tree.query(face.exterior)
         boundary_ways = []
         for c_i in cands:
-            bw = skeleton_ways[c_i]
-            if face.exterior.intersection(skeleton_lines[c_i]).length > 1e-6:
+            bw = urban_skeleton_ways[c_i]
+            if face.exterior.intersection(urban_skeleton_lines[c_i]).length > 1e-6:
                 boundary_ways.append(bw)
 
         has_bridge = any(bw.get("is_bridge", False) for bw in boundary_ways)
