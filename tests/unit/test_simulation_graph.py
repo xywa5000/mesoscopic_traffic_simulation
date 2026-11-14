@@ -1,0 +1,129 @@
+"""
+tests/unit/test_simulation_graph.py
+
+Unit tests for build_simulation_graph module:
+1. Spatial clustering of intersections on the same elevation layer.
+2. Isolation of grade-separated structures (layer != 0 / bridges).
+3. Directed edge generation with Part A and Part B approach partitioning.
+4. Azimuthal clockwise topology sorting.
+5. Signalized intersection flag detection.
+"""
+
+import pytest
+from scripts.data_prep.build_simulation_graph import (
+    cluster_intersection_nodes,
+    build_simulation_graph,
+    compute_bearing,
+    haversine_distance,
+)
+
+
+def test_haversine_distance():
+    # Distance between Wrocław Rynek and a point ~111m north should be ~111m
+    lon = 17.0320
+    lat1 = 51.1098
+    lat2 = 51.1108  # ~0.001 deg lat ~ 111 m
+    dist = haversine_distance(lon, lat1, lon, lat2)
+    assert 105.0 <= dist <= 115.0
+
+
+def test_compute_bearing():
+    # Due North: 0 deg
+    assert compute_bearing(17.0, 51.0, 17.0, 51.1) == pytest.approx(0.0, abs=1.0)
+    # Due East: 90 deg
+    assert compute_bearing(17.0, 51.0, 17.1, 51.0) == pytest.approx(90.0, abs=1.0)
+    # Due South: 180 deg
+    assert compute_bearing(17.0, 51.1, 17.0, 51.0) == pytest.approx(180.0, abs=1.0)
+    # Due West: 270 deg
+    assert compute_bearing(17.1, 51.0, 17.0, 51.0) == pytest.approx(270.0, abs=1.0)
+
+
+def test_cluster_same_layer_merges():
+    # Two nodes 10m apart on layer 0 should merge
+    nodes_coords = {
+        101: (17.00000, 51.00000),
+        102: (17.00010, 51.00000),  # ~7m east
+    }
+    node_layers = {101: 0, 102: 0}
+    clusters = cluster_intersection_nodes(
+        candidate_node_ids={101, 102},
+        nodes_coords=nodes_coords,
+        node_layers=node_layers,
+        traffic_signal_nids={102},
+        cluster_radius_m=20.0,
+    )
+    assert len(clusters) == 1
+    assert set(clusters[0]["member_node_ids"]) == {101, 102}
+    assert clusters[0]["has_traffic_lights"] is True
+    assert clusters[0]["layer"] == 0
+
+
+def test_cluster_different_layers_stay_separate():
+    # Two nodes at the exact same coordinates, but one on layer 0 and one on bridge (layer 1)
+    nodes_coords = {
+        201: (17.00000, 51.00000),
+        202: (17.00000, 51.00000),  # 0m apart!
+    }
+    node_layers = {201: 0, 202: 1}  # Different layers!
+    clusters = cluster_intersection_nodes(
+        candidate_node_ids={201, 202},
+        nodes_coords=nodes_coords,
+        node_layers=node_layers,
+        traffic_signal_nids=set(),
+        cluster_radius_m=20.0,
+    )
+    # Must NOT be merged!
+    assert len(clusters) == 2
+    layers = {c["layer"] for c in clusters}
+    assert layers == {0, 1}
+
+
+def test_build_simulation_graph_toy_network():
+    # Mini network: 2 intersections connected by 200m road
+    toy_data = {
+        "skeleton_nodes": {
+            "1": [17.0000, 51.0000],
+            "2": [17.0010, 51.0000],
+            "3": [17.0028, 51.0000],  # ~195m away
+        },
+        "skeleton_ways": [
+            {
+                "id": 999,
+                "name": "Ulica Testowa",
+                "highway": "primary",
+                "rank": 3,
+                "is_bridge": False,
+                "oneway": "yes",
+                "lanes": 2,
+                "turn_lanes": "left|through",
+                "maxspeed": "50",
+                "layer": 0,
+                "node_ids": [1, 2, 3],
+                "coords": [[17.0000, 51.0000], [17.0010, 51.0000], [17.0028, 51.0000]],
+            }
+        ],
+        "centroids": [],
+        "external_entries": [],
+        "connectors": [],
+        "traffic_signals": [3],
+    }
+
+    graph = build_simulation_graph(toy_data, cluster_radius_m=20.0, pocket_default_length_m=50.0)
+
+    assert graph["metadata"]["total_nodes"] == 2
+    assert graph["metadata"]["total_edges"] == 1
+
+    edge = graph["edges"][0]
+    assert edge["name"] == "Ulica Testowa"
+    assert edge["speed_limit_kmh"] == 50
+    assert edge["part_a"]["lanes_count"] == 2
+    # Part B should be 50m with 2 lanes
+    assert edge["part_b"]["length_m"] == 50.0
+    assert edge["part_b"]["lanes_count"] == 2
+    assert edge["part_b"]["lane_turns"] == ["left", "through"]
+    assert edge["total_length_m"] == pytest.approx(195.0, abs=10.0)
+    assert edge["part_a"]["length_m"] == pytest.approx(edge["total_length_m"] - 50.0, abs=1.0)
+
+    # The destination intersection should have traffic signals
+    dest_node = next(n for n in graph["nodes"] if n["id"] == edge["to_node"])
+    assert dest_node["has_traffic_lights"] is True
