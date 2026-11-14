@@ -212,6 +212,310 @@ def cluster_intersection_nodes(
     return clusters
 
 
+def contract_transit_nodes(
+    sim_nodes: dict,
+    sim_edges: list,
+    pocket_default_length_m: float = 50.0,
+) -> list:
+    """
+    Simplifies the graph by contracting degree-2 transit nodes (consecutive segments along
+    the same roadway with no junction, branch, or traffic light):
+    - Sums total lengths: L_new = L_in + L_out
+    - Merges polylines: coords_in[:-1] + coords_out
+    - Re-partitions the merged edge into Part A (cruise) and Part B (approach into destination)
+    - Removes intermediate transit nodes from the graph
+    """
+    edges_by_id = {e["id"]: e for e in sim_edges}
+    edge_counter = len(sim_edges) + 100000
+
+    changed = True
+    iterations = 0
+    total_contracted = 0
+
+    while changed and iterations < 30:
+        changed = False
+        iterations += 1
+        candidate_nids = list(sim_nodes.keys())
+
+        for nid in candidate_nids:
+            if nid not in sim_nodes:
+                continue
+
+            node = sim_nodes[nid]
+            if node["type"] in ("external_entry", "centroid"):
+                continue
+            if node.get("has_traffic_lights"):
+                continue
+
+            inc = node["incoming_edge_ids"]
+            out = node["outgoing_edge_ids"]
+
+            # Case 1: Pure 1-way transit (1 incoming, 1 outgoing)
+            if len(inc) == 1 and len(out) == 1:
+                e_in_id = inc[0]
+                e_out_id = out[0]
+                if e_in_id not in edges_by_id or e_out_id not in edges_by_id:
+                    continue
+                e_in = edges_by_id[e_in_id]
+                e_out = edges_by_id[e_out_id]
+
+                u = e_in["from_node"]
+                w = e_out["to_node"]
+
+                if u == nid or w == nid or u == w:
+                    continue  # Avoid self-loops
+                if e_in.get("highway") == "connector" or e_out.get("highway") == "connector":
+                    continue  # Keep connectors to centroids distinct
+                if e_in.get("highway") != e_out.get("highway"):
+                    continue  # Keep boundaries between different road ranks
+
+                # Merge e_in (u -> nid) and e_out (nid -> w) into e_new (u -> w)
+                edge_counter += 1
+                new_edge_id = f"EDGE_M_{edge_counter}_{u}_{w}"
+                total_len = round(e_in["total_length_m"] + e_out["total_length_m"], 1)
+                new_coords = e_in["coords"][:-1] + e_out["coords"]
+
+                # Part A and Part B partitioning for the merged link:
+                part_b_len = min(pocket_default_length_m, 0.5 * total_len)
+                part_a_len = max(0.0, total_len - part_b_len)
+
+                # Part B takes the approach properties of e_out (leading directly to w)
+                part_b_lanes = e_out["part_b"]["lanes_count"]
+                part_b_turns = e_out["part_b"]["lane_turns"]
+                part_a_lanes = e_in["part_a"]["lanes_count"]
+
+                new_edge = {
+                    "id": new_edge_id,
+                    "from_node": u,
+                    "to_node": w,
+                    "name": e_out.get("name") or e_in.get("name"),
+                    "highway": e_in.get("highway"),
+                    "speed_limit_kmh": e_in["speed_limit_kmh"],
+                    "total_length_m": total_len,
+                    "part_a": {
+                        "length_m": round(part_a_len, 1),
+                        "lanes_count": part_a_lanes,
+                    },
+                    "part_b": {
+                        "length_m": round(part_b_len, 1),
+                        "lanes_count": part_b_lanes,
+                        "lane_turns": part_b_turns,
+                    },
+                    "coords": new_coords,
+                }
+
+                # Update node u
+                if u in sim_nodes:
+                    sim_nodes[u]["outgoing_edge_ids"] = [
+                        new_edge_id if eid == e_in_id else eid
+                        for eid in sim_nodes[u]["outgoing_edge_ids"]
+                    ]
+
+                # Update node w
+                if w in sim_nodes:
+                    sim_nodes[w]["incoming_edge_ids"] = [
+                        new_edge_id if eid == e_out_id else eid
+                        for eid in sim_nodes[w]["incoming_edge_ids"]
+                    ]
+
+                # Remove old edges, add new edge
+                del edges_by_id[e_in_id]
+                del edges_by_id[e_out_id]
+                edges_by_id[new_edge_id] = new_edge
+
+                # Delete transit node
+                del sim_nodes[nid]
+                changed = True
+                total_contracted += 1
+                continue
+
+            # Case 2: 2-way transit between exactly 2 neighbors u and w
+            if len(inc) == 2 and len(out) == 2:
+                inc_edges = [edges_by_id.get(eid) for eid in inc if eid in edges_by_id]
+                out_edges = [edges_by_id.get(eid) for eid in out if eid in edges_by_id]
+                if len(inc_edges) != 2 or len(out_edges) != 2:
+                    continue
+
+                u_candidates = {e["from_node"] for e in inc_edges}
+                w_candidates = {e["to_node"] for e in out_edges}
+
+                if u_candidates != w_candidates or len(u_candidates) != 2:
+                    continue
+
+                u, w = list(u_candidates)
+                if u == nid or w == nid or u == w:
+                    continue
+
+                e_u_nid = next((e for e in inc_edges if e["from_node"] == u), None)
+                e_w_nid = next((e for e in inc_edges if e["from_node"] == w), None)
+                e_nid_w = next((e for e in out_edges if e["to_node"] == w), None)
+                e_nid_u = next((e for e in out_edges if e["to_node"] == u), None)
+
+                if not (e_u_nid and e_w_nid and e_nid_w and e_nid_u):
+                    continue
+
+                if e_u_nid.get("highway") == "connector" or e_w_nid.get("highway") == "connector":
+                    continue
+                if e_u_nid.get("highway") != e_nid_w.get("highway"):
+                    continue
+
+                # Merge u -> nid -> w into u -> w
+                edge_counter += 1
+                new_uw_id = f"EDGE_M_{edge_counter}_{u}_{w}"
+                total_len_uw = round(e_u_nid["total_length_m"] + e_nid_w["total_length_m"], 1)
+                coords_uw = e_u_nid["coords"][:-1] + e_nid_w["coords"]
+                pb_uw = min(pocket_default_length_m, 0.5 * total_len_uw)
+                pa_uw = max(0.0, total_len_uw - pb_uw)
+
+                new_edge_uw = {
+                    "id": new_uw_id,
+                    "from_node": u,
+                    "to_node": w,
+                    "name": e_nid_w.get("name") or e_u_nid.get("name"),
+                    "highway": e_u_nid.get("highway"),
+                    "speed_limit_kmh": e_u_nid["speed_limit_kmh"],
+                    "total_length_m": total_len_uw,
+                    "part_a": {
+                        "length_m": round(pa_uw, 1),
+                        "lanes_count": e_u_nid["part_a"]["lanes_count"],
+                    },
+                    "part_b": {
+                        "length_m": round(pb_uw, 1),
+                        "lanes_count": e_nid_w["part_b"]["lanes_count"],
+                        "lane_turns": e_nid_w["part_b"]["lane_turns"],
+                    },
+                    "coords": coords_uw,
+                }
+
+                # Merge w -> nid -> u into w -> u
+                edge_counter += 1
+                new_wu_id = f"EDGE_M_{edge_counter}_{w}_{u}"
+                total_len_wu = round(e_w_nid["total_length_m"] + e_nid_u["total_length_m"], 1)
+                coords_wu = e_w_nid["coords"][:-1] + e_nid_u["coords"]
+                pb_wu = min(pocket_default_length_m, 0.5 * total_len_wu)
+                pa_wu = max(0.0, total_len_wu - pb_wu)
+
+                new_edge_wu = {
+                    "id": new_wu_id,
+                    "from_node": w,
+                    "to_node": u,
+                    "name": e_nid_u.get("name") or e_w_nid.get("name"),
+                    "highway": e_w_nid.get("highway"),
+                    "speed_limit_kmh": e_w_nid["speed_limit_kmh"],
+                    "total_length_m": total_len_wu,
+                    "part_a": {
+                        "length_m": round(pa_wu, 1),
+                        "lanes_count": e_w_nid["part_a"]["lanes_count"],
+                    },
+                    "part_b": {
+                        "length_m": round(pb_wu, 1),
+                        "lanes_count": e_nid_u["part_b"]["lanes_count"],
+                        "lane_turns": e_nid_u["part_b"]["lane_turns"],
+                    },
+                    "coords": coords_wu,
+                }
+
+                # Update node u
+                if u in sim_nodes:
+                    sim_nodes[u]["outgoing_edge_ids"] = [
+                        new_uw_id if eid == e_u_nid["id"] else eid
+                        for eid in sim_nodes[u]["outgoing_edge_ids"]
+                    ]
+                    sim_nodes[u]["incoming_edge_ids"] = [
+                        new_wu_id if eid == e_nid_u["id"] else eid
+                        for eid in sim_nodes[u]["incoming_edge_ids"]
+                    ]
+
+                # Update node w
+                if w in sim_nodes:
+                    sim_nodes[w]["incoming_edge_ids"] = [
+                        new_uw_id if eid == e_nid_w["id"] else eid
+                        for eid in sim_nodes[w]["incoming_edge_ids"]
+                    ]
+                    sim_nodes[w]["outgoing_edge_ids"] = [
+                        new_wu_id if eid == e_w_nid["id"] else eid
+                        for eid in sim_nodes[w]["outgoing_edge_ids"]
+                    ]
+
+                # Clean up old edges
+                del edges_by_id[e_u_nid["id"]]
+                del edges_by_id[e_nid_w["id"]]
+                del edges_by_id[e_w_nid["id"]]
+                del edges_by_id[e_nid_u["id"]]
+
+                edges_by_id[new_uw_id] = new_edge_uw
+                edges_by_id[new_wu_id] = new_edge_wu
+
+                del sim_nodes[nid]
+                changed = True
+                total_contracted += 1
+                continue
+
+    print(f"[+] Degree-2 transit contraction: merged and removed {total_contracted:,} redundant transit nodes in {iterations} passes.")
+    return list(edges_by_id.values())
+
+
+def classify_node_types(sim_nodes: dict, edges_list: list):
+    """
+    Assigns realistic functional transportation types to remaining network nodes:
+    - signalized_intersection: Controlled by traffic signals
+    - merge_diverge: Grade-separated motorway / trunk slip ramp merges and diverges
+    - priority_intersection: At-grade multi-branch intersection with priority rules
+    - external_entry: Metropolitan cordon entry corridor
+    - centroid: Residential district traffic generation centroid
+    - cul_de_sac: Dead-end or turnaround point
+    """
+    edges_by_id = {e["id"]: e for e in edges_list}
+
+    for nid, node in sim_nodes.items():
+        if node["type"] in ("external_entry", "centroid"):
+            continue
+
+        if node.get("has_traffic_lights"):
+            node["type"] = "signalized_intersection"
+            continue
+
+        incident_eids = node["incoming_edge_ids"] + node["outgoing_edge_ids"]
+        incident_edges = [edges_by_id[eid] for eid in incident_eids if eid in edges_by_id]
+        hw_classes = {e.get("highway") for e in incident_edges}
+
+        # Check if connected to motorway / trunk infrastructure
+        has_motorway = any(h in ("motorway", "motorway_link", "trunk", "trunk_link") for h in hw_classes)
+        distinct_neighbors = set()
+        for e in incident_edges:
+            distinct_neighbors.add(e["from_node"] if e["to_node"] == nid else e["to_node"])
+
+        if has_motorway and len(distinct_neighbors) >= 2:
+            node["type"] = "merge_diverge"
+        elif len(distinct_neighbors) >= 3:
+            node["type"] = "priority_intersection"
+        elif len(distinct_neighbors) <= 1:
+            node["type"] = "cul_de_sac"
+        else:
+            node["type"] = "transit_node"
+
+
+def recompute_clockwise_topology(sim_nodes: dict, edges_list: list):
+    """Recomputes azimuthal clockwise topology ordering for incident edges at every node."""
+    edges_by_id = {e["id"]: e for e in edges_list}
+
+    for nid, node in sim_nodes.items():
+        bearings = {}
+        for eid in node["outgoing_edge_ids"]:
+            if eid in edges_by_id:
+                coords = edges_by_id[eid]["coords"]
+                if len(coords) >= 2:
+                    bearings[eid] = compute_bearing(coords[0][0], coords[0][1], coords[1][0], coords[1][1])
+
+        for eid in node["incoming_edge_ids"]:
+            if eid in edges_by_id:
+                coords = edges_by_id[eid]["coords"]
+                if len(coords) >= 2:
+                    bearings[eid] = compute_bearing(coords[-1][0], coords[-1][1], coords[-2][0], coords[-2][1])
+
+        node["topology_clockwise"] = sorted(bearings.keys(), key=lambda k: bearings[k])
+
+
 def build_simulation_graph(
     contracted_data: dict,
     cluster_radius_m: float = 20.0,
@@ -241,10 +545,12 @@ def build_simulation_graph(
     # A junction is any way endpoint, or any node shared across multiple ways
     node_layers = {}
     node_way_count = defaultdict(int)
+    node_highway_types = defaultdict(set)
     way_endpoints = set()
 
     for w in skeleton_ways:
         layer = w.get("layer", 1 if w.get("is_bridge", False) else 0)
+        hw = w.get("highway")
         nids = w["node_ids"]
         if nids:
             way_endpoints.add(nids[0])
@@ -252,6 +558,8 @@ def build_simulation_graph(
         for nid in nids:
             node_layers[nid] = max(node_layers.get(nid, 0), layer)
             node_way_count[nid] += 1
+            if hw:
+                node_highway_types[nid].add(hw)
 
     # Candidate nodes for intersection clustering:
     # 1. Way endpoints
@@ -511,9 +819,18 @@ def build_simulation_graph(
 
     # Connect residential centroids via radial connector edges
     print(f"[*] Integrating {len(connectors):,} residential centroid connectors...")
+    filtered_motorway_connectors = 0
+
     for c in connectors:
         c_from = c.get("from")
         gw_nid = c.get("to") or c.get("gateway_node_id")
+
+        # Access control rule: residential centroids CANNOT connect directly to motorways/freeways!
+        hw_types = node_highway_types.get(gw_nid, set())
+        if hw_types and all(h in ("motorway", "motorway_link") for h in hw_types):
+            filtered_motorway_connectors += 1
+            continue
+
         cid_str = centroid_node_ids.get(c_from)
         gw_cluster = node_to_cluster_id.get(gw_nid)
 
@@ -544,21 +861,32 @@ def build_simulation_graph(
                 road_name="Łącznik osiedlowy",
             )
 
+    if filtered_motorway_connectors > 0:
+        print(f"[-] Access control filter: removed {filtered_motorway_connectors} illegal connectors leading directly into motorways/freeways.")
+
+    # Contract degree-2 transit nodes (consecutive 1-in-1-out or 2-way segments without junctions)
+    print(f"[*] Contracting degree-2 transit nodes and unifying continuous segments...")
+    sim_edges = contract_transit_nodes(
+        sim_nodes=sim_nodes,
+        sim_edges=sim_edges,
+        pocket_default_length_m=pocket_default_length_m,
+    )
+
+    # Classify realistic functional node types (signals, merge/diverge, priority, entries, centroids)
+    print("[*] Classifying realistic transportation node types...")
+    classify_node_types(sim_nodes=sim_nodes, edges_list=sim_edges)
+
     # Calculate clockwise azimuthal topology for every node
     print("[*] Computing azimuthal clockwise topology for intersection nodes...")
-    for nid, node in sim_nodes.items():
-        bearings = node.pop("_incident_bearings", {})
-        # Sort incident edges clockwise by angle
-        sorted_edges = sorted(bearings.keys(), key=lambda eid: bearings[eid])
-        node["topology_clockwise"] = sorted_edges
+    recompute_clockwise_topology(sim_nodes=sim_nodes, edges_list=sim_edges)
 
-    # Remove isolated nodes (no incoming or outgoing edges)
+    # Filter active nodes (with at least one incoming or outgoing edge)
     active_nodes = [
         n for n in sim_nodes.values()
         if (len(n["incoming_edge_ids"]) > 0 or len(n["outgoing_edge_ids"]) > 0)
     ]
 
-    print(f"[+] Simulation graph constructed: {len(active_nodes):,} active nodes, {len(sim_edges):,} directed edges.")
+    print(f"[+] Simulation graph finalized: {len(active_nodes):,} active nodes, {len(sim_edges):,} directed edges.")
 
     # Export structure matching our approved JSON specification
     output_dict = {
@@ -568,10 +896,11 @@ def build_simulation_graph(
             "default_pocket_length_m": pocket_default_length_m,
             "total_nodes": len(active_nodes),
             "total_edges": len(sim_edges),
-            "total_intersections": sum(1 for n in active_nodes if n["type"] == "intersection"),
+            "signalized_intersections": sum(1 for n in active_nodes if n["type"] == "signalized_intersection"),
+            "priority_intersections": sum(1 for n in active_nodes if n["type"] == "priority_intersection"),
+            "motorway_junctions_merge_diverge": sum(1 for n in active_nodes if n["type"] == "merge_diverge"),
             "total_external_entries": sum(1 for n in active_nodes if n["type"] == "external_entry"),
             "total_centroids": sum(1 for n in active_nodes if n["type"] == "centroid"),
-            "signalized_intersections": sum(1 for n in active_nodes if n.get("has_traffic_lights")),
         },
         "nodes": active_nodes,
         "edges": sim_edges,
@@ -658,6 +987,7 @@ def plot_simulation_graph_preview(graph_data: dict, output_path: Path):
     # 2. Plot Nodes by category
     signals_x, signals_y = [], []
     priority_x, priority_y = [], []
+    merge_x, merge_y = [], []
     centroids_x, centroids_y = [], []
     entries_x, entries_y = [], []
 
@@ -671,30 +1001,37 @@ def plot_simulation_graph_preview(graph_data: dict, output_path: Path):
         elif ntype == "external_entry":
             entries_x.append(lon)
             entries_y.append(lat)
-        elif n.get("has_traffic_lights"):
+        elif ntype == "signalized_intersection":
             signals_x.append(lon)
             signals_y.append(lat)
-        else:
+        elif ntype == "merge_diverge":
+            merge_x.append(lon)
+            merge_y.append(lat)
+        elif ntype == "priority_intersection":
             priority_x.append(lon)
             priority_y.append(lat)
 
     # Scatter points
     if priority_x:
-        ax.scatter(priority_x, priority_y, c="#60a5fa", s=14, alpha=0.75, zorder=5, label="Skrzyżowania ustąp pierwszeństwa")
+        ax.scatter(priority_x, priority_y, c="#38bdf8", s=14, alpha=0.75, zorder=5, label="Skrzyżowania ustąp pierwszeństwa (miejskie)")
+    if merge_x:
+        ax.scatter(merge_x, merge_y, c="#f59e0b", marker="D", edgecolors="#ffffff", linewidths=0.6, s=24, zorder=6, label="Węzły autostradowe / łącznice (merge/diverge)")
     if signals_x:
-        ax.scatter(signals_x, signals_y, c="#ef4444", edgecolors="#ffffff", linewidths=0.6, s=32, zorder=6, label="Skrzyżowania z sygnalizacją świetlną")
+        ax.scatter(signals_x, signals_y, c="#ef4444", edgecolors="#ffffff", linewidths=0.6, s=32, zorder=7, label="Skrzyżowania z sygnalizacją świetlną")
     if centroids_x:
-        ax.scatter(centroids_x, centroids_y, c="#22c55e", marker="D", s=18, alpha=0.8, zorder=7, label="Centroidy kwartałów osiedlowych (C)")
+        ax.scatter(centroids_x, centroids_y, c="#22c55e", marker="D", s=18, alpha=0.8, zorder=8, label="Centroidy kwartałów osiedlowych (C)")
     if entries_x:
-        ax.scatter(entries_x, entries_y, c="#a855f7", marker="s", edgecolors="#ffffff", linewidths=0.8, s=48, zorder=8, label="Wjazdy zewnętrzne aglomeracji (E)")
+        ax.scatter(entries_x, entries_y, c="#c084fc", marker="s", edgecolors="#ffffff", linewidths=0.8, s=48, zorder=9, label="Wjazdy zewnętrzne aglomeracji (E)")
 
     # Title & Legend
     meta = graph_data.get("metadata", {})
     title_text = (
         f"WROCŁAW — GRAF SYMULACYJNY DLA SILNIKA MEZOSKOPOWEGO (C++)\n"
         f"Węzły: {meta.get('total_nodes', 0):,} (Sygnalizowane: {meta.get('signalized_intersections', 0):,}, "
+        f"Ustąp pierwszeństwa: {meta.get('priority_intersections', 0):,}, "
+        f"Węzły autostradowe: {meta.get('motorway_junctions_merge_diverge', 0):,}, "
         f"Centroidy: {meta.get('total_centroids', 0):,}, Wjazdy: {meta.get('total_external_entries', 0):,}) | "
-        f"Krawędzie skierowane: {meta.get('total_edges', 0):,} (Z wlotami Część B: 50 m)"
+        f"Krawędzie: {meta.get('total_edges', 0):,} (Z wlotami Część B: 50 m)"
     )
     ax.set_title(title_text, color="#f1f5f9", fontsize=13, pad=18, fontweight="bold")
     ax.set_aspect("equal", adjustable="datalim")
