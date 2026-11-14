@@ -127,3 +127,78 @@ def test_build_simulation_graph_toy_network():
     # The destination intersection should have traffic signals
     dest_node = next(n for n in graph["nodes"] if n["id"] == edge["to_node"])
     assert dest_node["has_traffic_lights"] is True
+
+
+def test_transit_node_contraction_sums_lengths():
+    # Chain of 3 ways: Node 1 -> Node 2 -> Node 3 -> Node 4
+    # Node 2 and Node 3 are degree-2 transit nodes (consecutive segments)
+    # The contraction should merge all into a single edge Node 1 -> Node 4, summing lengths!
+    toy_chain = {
+        "skeleton_nodes": {
+            "1": [17.0000, 51.0000],
+            "2": [17.0010, 51.0000],
+            "3": [17.0020, 51.0000],
+            "4": [17.0030, 51.0000],
+        },
+        "skeleton_ways": [
+            {
+                "id": 101,
+                "name": "Autostrada",
+                "highway": "motorway",
+                "rank": 1,
+                "is_bridge": False,
+                "oneway": "yes",
+                "lanes": 2,
+                "turn_lanes": None,
+                "maxspeed": "140",
+                "layer": 0,
+                "node_ids": [1, 2],
+                "coords": [[17.0000, 51.0000], [17.0010, 51.0000]],  # ~70m
+            },
+            {
+                "id": 102,
+                "name": "Autostrada",
+                "highway": "motorway",
+                "rank": 1,
+                "is_bridge": False,
+                "oneway": "yes",
+                "lanes": 2,
+                "turn_lanes": None,
+                "maxspeed": "140",
+                "layer": 0,
+                "node_ids": [2, 3],
+                "coords": [[17.0010, 51.0000], [17.0020, 51.0000]],  # ~70m
+            },
+            {
+                "id": 103,
+                "name": "Autostrada",
+                "highway": "motorway",
+                "rank": 1,
+                "is_bridge": False,
+                "oneway": "yes",
+                "lanes": 2,
+                "turn_lanes": None,
+                "maxspeed": "140",
+                "layer": 0,
+                "node_ids": [3, 4],
+                "coords": [[17.0020, 51.0000], [17.0030, 51.0000]],  # ~70m
+            },
+        ],
+        "centroids": [],
+        "external_entries": [],
+        "connectors": [],
+        "traffic_signals": [],
+    }
+
+    graph = build_simulation_graph(toy_chain, cluster_radius_m=20.0, pocket_default_length_m=50.0)
+
+    # Intermediate nodes 2 and 3 must be contracted away!
+    assert graph["metadata"]["total_nodes"] == 2
+    assert graph["metadata"]["total_edges"] == 1
+
+    edge = graph["edges"][0]
+    # Sum of 3 x ~70m = ~210m
+    assert edge["total_length_m"] == pytest.approx(210.0, abs=10.0)
+    assert edge["part_b"]["length_m"] == 50.0
+    assert edge["part_a"]["length_m"] == pytest.approx(edge["total_length_m"] - 50.0, abs=1.0)
+    assert edge["speed_limit_kmh"] == 140
