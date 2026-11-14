@@ -126,11 +126,27 @@ python scripts/data_prep/contract_network.py --skeleton-level tertiary --minor-l
 ```
 
 Wynik:
-* Struktura grafu zapisywana w `data/processed/wroclaw_contracted_tertiary_residential.json` (dla silnika C++).
+* Struktura grafu zapisywana w `data/processed/wroclaw_contracted_tertiary_residential.json`.
 * Czysty podgląd wizualny w `data/outputs/wroclaw_contracted_tertiary_residential_preview.png`.
 * Podgląd z identyfikatorami (`C1..Cn`, `E1..En`) w `data/outputs/wroclaw_contracted_tertiary_residential_labeled.png`.
 
-### 5. Generowanie szablonu parametrów generowania ruchu (Popyt / Źródła)
+### 5. Budowa grafu symulacyjnego dla C++ (Klasteryzacja skrzyżowań, wloty Część A/B)
+
+Dedykowany skrypt przekształca skontrahowaną sieć w pełny, skierowany graf symulacyjny dla silnika mezoskopowego:
+* **Klasteryzacja skrzyżowań (15–25 m)**: Łączenie mikrowęzłów i łącznic za wysepkami w obrębie tej samej sygnalizacji, z zachowaniem ścisłej separacji skrzyżowań wielopoziomowych (różne warstwy `layer` / wiadukty / tunele).
+* **Partycjonowanie krawędzi (Część A i B)**: Wydzielenie przelotowego odcinka dojazdowego (`Part A`) oraz wlotu / kieszeni skrętowej przed skrzyżowaniem (`Part B`: 50 m lub połowa odcinka) wraz z układem pasów i relacjami skrętu.
+* **Topologia kątowa**: Wyliczenie kolejności wlotów i wylotów wokół każdego wierzchołka zgodnie z ruchem wskazówek zegara (`topology_clockwise`).
+
+```bash
+# Budowa skierowanego grafu symulacyjnego i generowanie podglądu wysokiej rozdzielczości:
+python scripts/data_prep/build_simulation_graph.py --plot-preview
+```
+
+Wynik:
+* Docelowy graf symulacyjny w `data/processed/wroclaw_simulation_network.json` (wczytywany bezpośrednio przez silnik C++).
+* Wysokiej rozdzielczości mapa grafu symulacyjnego z wyróżnionymi wlotami i sygnalizacją w `data/outputs/wroclaw_simulation_network_preview.png`.
+
+### 6. Generowanie szablonu parametrów generowania ruchu (Popyt / Źródła)
 
 Aby umożliwić ręczne definiowanie natężenia ruchu wchodzącego do symulacji (zarówno z zewnątrz miasta, jak i z poszczególnych kwartałów osiedlowych), skrypt generuje czytelny plik szablonu (JSON lub YAML) w katalogu `data/processed/`:
 
@@ -142,9 +158,9 @@ python scripts/data_prep/generate_demand_template.py
 python scripts/data_prep/generate_demand_template.py --format yaml --preset-heuristic
 ```
 
-Pliki trafiają do `data/processed/traffic_generation_template.[json|yaml]`. Każdy węzeł źródłowy posiada etykietę `map_id` (`E1..E46` lub `C1..C389`) odpowiadającą mapie, opis sektora oraz pole `input_vehicles_per_hour`. Po uzupełnieniu parametrów gotowy plik przenosi się do `experiments/base_scenarios/` jako skonfigurowany scenariusz badawczy.
+Pliki trafiają do `data/processed/traffic_generation_template.[json|yaml]`. Każdy węzeł źródłowy posiada etykietę `map_id` (`E1..E39` lub `C1..C436`) oraz `sim_node_id` odpowiadające grafowi symulacyjnemu.
 
-### 6. Uruchamianie testów
+### 7. Uruchamianie testów
 
 - **Python (pytest)**:
   ```bash
