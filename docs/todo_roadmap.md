@@ -1,0 +1,30 @@
+# Lista TODO i mapa drogowa rozwoju
+
+Poniższa lista zbiera zidentyfikowane zadania otwarte zarówno w warstwie przygotowania danych (Python), jak i w samym silniku symulacyjnym (C++) — uporządkowane według priorytetu wdrożenia.
+
+---
+
+## 1. Dane wejściowe i przygotowanie grafu (`scripts/data_prep/`)
+
+- [ ] **Wykluczenie skrzyżowań na `external_entry`:** Dopracować `scripts/data_prep/build_simulation_graph.py` / `contract_network.py`, tak aby węzeł typu `external_entry` był zawsze wyłącznie punktem krańcowym drogi na krawędzi obszaru mapy, a nie skrzyżowaniem z innymi krawędziami lub łącznikami osiedlowymi (obecnie wykryte przypadki w sieci Wrocławia: `INT_4184` / `E9` oraz `INT_7383` / `E17`, gdzie podpięty jest `CENTROID_C388` / `CENTROID_C380`).
+- [ ] **Diagnoza jednokierunkowych wlotów bez powrotu (np. `E18`):** Sprawdzić przyczynę powstawania węzłów `external_entry` o zerowym stopniu wejściowym (`INT_131` / `E18` na S8 — `in: 0, out: 1`) w danych OpenStreetMap oraz w potoku ekstrakcji `download_osm.py` -> `build_simulation_graph.py` (np. ucięcie tylko jednej jezdni autostrady na granicy BBoxa lub brak parowania wlot/wylot).
+- [ ] **Szablon prawdopodobieństw podróży (macierz OD / rozkład celów):** Rozszerzyć `generate_demand_template.py` oraz format popytu (`traffic_generation_template.*`) o jawne definicje prawdopodobieństw wyboru `target` (lub wagi atrakcyjności celów / macierz OD) dla źródeł `centroid` i `external_entry`.
+- [ ] **Ekstrakcja sygnalizacji świetlnej z OSM:** Zweryfikować, dlaczego `signalized_intersections` w `wroclaw_simulation_network.json` wynosi obecnie `0`, i przywrócić/uzupełnić oznaczanie skrzyżowań z sygnalizacją (`has_traffic_lights: true`).
+
+---
+
+## 2. Silnik symulacyjny C++ — wersja bazowa (`src/core/`, `src/sim/`)
+
+- [ ] **Parser i walidator sieci:** Implementacja `NetworkLoader` + `NetworkValidator` z rozwiązywaniem tagów `"none"` w `lane_turns`, kontrolą `in_degree`/`out_degree` dla źródeł i celów oraz raportowaniem ostrzeżeń dla anomalii topologicznych.
+- [ ] **Generator planów sygnalizacji przed startem symulacji:** Budowa macierzy kolizji na bazie `topology_clockwise` i azymutów oraz wyznaczanie faz metodą kolorowania grafu konfliktów (`SignalPlanner`).
+- [ ] **Szczegółowe reguły dla różnych podtypów skrzyżowań bez sygnalizacji:** Rozbudować domyślną regułę proporcjonalną (np. 75% / 25% dla wyższej klasy `highway` + historia $N$ przejazdów) o dedykowane warianty (np. ronda, skrzyżowania równorzędne z zasadą prawej ręki, drogi z pierwszeństwem łamanym).
+- [ ] **Wymienne algorytmy routingu (`path`):** Implementacja co najmniej dwóch wariantów wybieranych z konfiguracji (np. `Dijkstra`, `A*`), z opcją późniejszego rozszerzenia o routing dynamiczny po bieżących czasach przejazdu.
+- [ ] **Logowanie zdarzeń i metryk:** Eksport zdarzeń pojazdów (`SPAWN`, `MOVE`, `ARRIVAL`), statystyk czasów przejazdu (`T_real` vs `T_theoretical`) oraz natężeń na krawędziach per timestamp.
+
+---
+
+## 3. Rozwój zaawansowany i optymalizacja (`src/sim/`, `src/opt/`, `src/solvers/`)
+
+- [ ] **Adaptacyjna sygnalizacja świetlna:** Rozszerzenie `SignalPlanner` / sterownika skrzyżowania o tryb dynamiczny, dostosowujący długości faz zielonego lub kolejność faz do aktualnych kolejek na wlotach `Part B`.
+- [ ] **Warstwa optymalizacyjna (`src/opt/`):** Podpięcie algorytmów optymalizacyjnych (heurystyki / metaheurystyki) minimalizujących średni czas przejazdu pojazdów w sieci.
+- [ ] **Integracja z solverami MILP (`src/solvers/`):** Połączenie z HiGHS / SCIP / GLPK dla statycznych podproblemów optymalizacyjnych (np. koordynacja sygnalizacji lub wybór zmian infrastrukturalnych).
