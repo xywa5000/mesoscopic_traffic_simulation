@@ -50,6 +50,9 @@ Dokument przekłada specyfikację modelu mezoskopowego na strukturę modułów w
   * Interfejs `IRouter` z wymiennymi implementacjami wybieranymi parametrem konfiguracji (`DijkstraRouter`, `AStarRouter`; w przyszłości warianty dynamiczne).
   * Wymusza warunek: węzeł `type == Centroid` może być tylko początkiem lub końcem ścieżki (węzły pośrednie `Centroid` są pomijane w relaksacji).
   * Oprócz `path` zwraca `t_theoretical` będący sumą $\sum_{e \in \text{path}} (L_A(e) + L_B(e)) / v_{\text{free}}(e)$.
+* **`DemandGenerator.hpp / .cpp`:**
+  * Przed startem symulacji buduje dla każdego aktywnego źródła `i` rozkład dyskretny celów (`std::discrete_distribution<uint32_t>`) zgodnie z `demand_distribution` (model grawitacyjny, wagi, `od_overrides` i wykluczenie nieosiągalnych węzłów).
+  * Ewaluuje przedziałowy profil czasowy $m(t)$ (`constant`, `linear`, `sinusoidal`, `gaussian_peak`, `points`) oraz generuje nowe pojazdy w trybie `poisson` (`std::poisson_distribution<int>`) lub `deterministic` (akumulator źródłowy).
 * **`LaneQueue.hpp`:**
   * Przechowuje bufor `{VehicleId, double t_ready}`, pojemność `capacity`, aktualny akumulator `double accumulator = 0.0`.
   * Metody `can_accept()`, `front_ready(double t_current)`, `push(VehicleId, double t_ready)`, `pop()`.
