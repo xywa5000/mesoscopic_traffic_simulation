@@ -1,0 +1,80 @@
+# Bazowa konfiguracja scenariusza dla silnika symulacji mezoskopowej (meso_sim)
+
+inputs:
+  network_path: "data/processed/wroclaw_simulation_network.json"
+  demand_path: "data/processed/traffic_generation_template.yaml"
+  closures: []
+
+simulation:
+  delta_t_sec: 1.0          # krok czasowy symulacji [s], np. 0.1, 0.5, 1.0, 2.0
+  duration_sec: 3600.0      # łączny czas trwania symulacji [s] (1h)
+  warmup_sec: 300.0         # okres rozgrzewki wyłączony ze statystyk [s]
+  seed: 42                  # ziarno RNG dla pełnej deterministyczności
+
+physics:
+  effective_vehicle_length_m: 7.0       # długość pojazdu z buforem [m] do liczenia pojemności
+  min_lane_capacity: 1                  # minimalna pojemność jednego pasa [poj.]
+  default_saturation_flow_vph: 1800.0   # bazowa przepustowość nasycenia [poj./h/pas]
+  accumulator_max_cap: 1.0              # limit górny akumulatora (brak kumulacji na pustej drodze)
+  saturation_flow_by_highway:
+    motorway: 2100.0
+    motorway_link: 1900.0
+    trunk: 2000.0
+    primary: 1800.0
+    secondary: 1650.0
+    tertiary: 1500.0
+    connector: 1200.0
+
+demand_distribution:
+  mode: "gravity"                   # "gravity" | "weighted" | "uniform_reachable" | "explicit_matrix"
+  alpha: 1.0                        # wykładnik wagi atrakcyjności celu W_j
+  beta: 1.2                         # wykładnik tłumienia odległością d_ij
+  min_distance_km: 1.5              # minimalna odległość tłumiąca mikro-podróże między sąsiednimi kwartałami
+  center_attraction_bias: 1.2       # >1.0 premiuje cele bliżej centrum (np. szczyt poranny)
+  category_multipliers:
+    external_to_internal: 1.0
+    external_to_external: 0.25      # mniejszy udział tranzytu międzymiastowego przez miasto
+    internal_to_external: 0.35
+    internal_to_internal: 1.0
+  od_overrides: []                  # opcjonalnie: [{from: "E5", to: "E12", share: 0.30}]
+
+demand_profile:
+  generation_mode: "poisson"        # "poisson" | "deterministic"
+  default_segments:
+    - t_start_sec: 0.0
+      t_end_sec: 900.0              # 0..15 min: narastanie ruchu do szczytu
+      type: "linear"
+      from: 0.5
+      to: 1.3
+    - t_start_sec: 900.0
+      t_end_sec: 2700.0             # 15..45 min: plateau szczytowe z lekkimi oscylacjami
+      type: "sinusoidal"
+      baseline: 1.3
+      amplitude: 0.15
+      period_sec: 600.0
+      phase_rad: 0.0
+    - t_start_sec: 2700.0
+      t_end_sec: 3600.0             # 45..60 min: wygaszanie natężenia
+      type: "linear"
+      from: 1.3
+      to: 0.5
+
+routing:
+  algorithm: "dijkstra"     # dostępne: "dijkstra", "astar"
+  allow_centroid_transit: false
+
+intersections:
+  priority_major_ratio: 0.75        # udział drogi głównej na priority_intersection
+  priority_history_window_n: 20     # okno historii N ostatnich przejazdów
+  signals:
+    cycle_sec: 90.0
+    all_red_sec: 3.0
+    min_green_sec: 10.0
+
+output:
+  dir: "data/outputs/baseline_run"
+  aggregation_interval_sec: 60.0    # interwał agregacji natężeń na krawędziach [s]
+  export_summary: true
+  export_edge_metrics: true
+  export_vehicle_events: true
+  include_move_events: false        # logi każdego przejścia (uwaga na rozmiar pliku przy dużej sieci)
