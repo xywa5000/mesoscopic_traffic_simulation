@@ -56,9 +56,40 @@ Pojazd jest lekką instancją zawierającą wyłącznie dane identyfikacyjne, tr
 * `t_theoretical`: teoretyczny najkrótszy czas przejazdu po `path` w pustej sieci (bez kolejek i wyłącznie na zielonym świetle),
 * `t_enter_segment` ($t_0$) lub `t_ready`: czas wejścia na bieżący segment (lub wyliczony najwcześniejszy czas opuszczenia segmentu).
 
-### 2.2. Cykl życia pojazdu
+### 2.2. Popyt przestrzenny i czasowy (generacja pojazdów)
 
-1. **Generacja:** Pojazd powstaje w węźle `source` (według zadanego natężenia i rozkładu prawdopodobieństwa celów). W momencie generacji wybierany jest `target` oraz obliczana jest trasa `path` z wykorzystaniem wybranego w konfiguracji algorytmu routingu (parametr: np. `dijkstra`, `astar`, docelowo również warianty ważone aktualnym stanem sieci).
+Liczba pojazdów generowanych w źródle $i$ (`centroid` lub `external_entry`) w czasie $t$ oraz sposób wyboru celu $j$ rozdzielono na dwa niezależne modele:
+
+#### A. Profil czasowy generacji $Q(i, t)$
+Każde źródło $i$ ma zdefiniowane bazowe natężenie $Q_{\text{base}}(i)$ (w $\text{poj./h}$). W trakcie symulacji natężenie chwilowe skalowane jest przez przedziałowy mnożnik czasowy $m(t) \ge 0$:
+
+$$
+Q(i, t) = Q_{\text{base}}(i) \cdot m(t)
+$$
+
+Horyzont czasu $[0, T_{\text{end}}]$ dzieli się na rozłączne przedziały $[t_{\text{start}}, t_{\text{end}})$, z których każdy przyjmuje jeden z typów funkcji:
+* **`constant`:** stała wartość $m(t) = c$.
+* **`linear`:** liniowy wzrost lub spadek od $m_{\text{from}}$ do $m_{\text{to}}$.
+* **`sinusoidal`:** oscylacje wokół wartości bazowej: $m(t) = \max\big(0,\ b + a \cdot \sin(\frac{2\pi(t - t_{\text{start}})}{P} + \phi)\big)$.
+* **`gaussian_peak`:** pojedyncza górka szczytowa (wzrost i spadek wokół $t_{\text{peak}}$): $m(t) = b + \Delta p \cdot \exp\big(-\frac{(t - t_{\text{peak}})^2}{2\sigma^2}\big)$.
+* **`points`:** odcinkowo-liniowa interpolacja zadanych punktów $(t_k, m_k)$.
+
+Możliwe jest zdefiniowanie wspólnego profilu domyślnego oraz opcjonalnych profili odrębnych dla wlotów zewnętrznych (`external_entries`) i osiedli wewnętrznych (`internal_centroids`). W kroku $\Delta t$ oczekiwana liczba pojazdów w źródle $i$ wynosi $\lambda_i(t) = \frac{Q(i, t)}{3600} \cdot \Delta t$ i jest realizowana:
+* w trybie **`poisson`:** przez losowanie $N_{\text{new}} \sim \text{Poisson}(\lambda_i(t))$ (z użyciem kontrolowanego `seed`),
+* w trybie **`deterministic`:** przez akumulator źródłowy $A_i^{\text{src}} \leftarrow A_i^{\text{src}} + \lambda_i(t)$ (nowy pojazd przy każdym przekroczeniu $1.0$).
+
+#### B. Wybór celu podróży $P(j \mid i)$
+Dla każdego źródła $i$ zbiór dopuszczalnych celów $J_i$ obejmuje wyłącznie osiągalne węzły typu `centroid` lub `external_entry` spełniające $j \ne i$ oraz posiadające co najmniej jedną krawędź wejściową (`in_degree > 0`). Rozkład prawdopodobieństwa wyboru celu wyznaczany jest przed startem symulacji w jednym z trybów:
+1. **`gravity` (domyślny model grawitacyjny):**
+   $$P(j \mid i) \propto \frac{W_j^{\alpha}}{\left(\max(d_{\min},\ d_{ij})\right)^{\beta}} \cdot \text{factor}(i, j)$$
+   gdzie $W_j$ to waga atrakcyjności celu (np. wynikająca z wielkości kwartału, klasy drogi wlotowej oraz bliskości centrum), $d_{ij}$ to odległość między $i$ a $j$, $d_{\min}$ to minimalny dystans tłumiący mikro-podróże między sąsiednimi kwartałami, a $\text{factor}(i, j)$ uwzględnia mnożniki kategorii (np. udział tranzytu `external -> external` oraz kierunkowe przyciąganie do centrum w godzinach szczytu).
+2. **`weighted`:** losowanie proporcjonalne wyłącznie do wag atrakcyjności $W_j$ ($\beta = 0$).
+3. **`uniform_reachable`:** rozkład jednostajny po wszystkich osiągalnych celach $j \in J_i$.
+4. **`explicit_matrix`:** jawnie zadana macierz lub nadpisania `od_overrides` (konkretne pary `source -> target` z zadanym udziałem lub natężeniem mają pierwszeństwo przed regułą grawitacyjną).
+
+### 2.3. Cykl życia pojazdu
+
+1. **Generacja:** Pojazd powstaje w węźle `source` zgodnie z profilem $Q(i, t)$. W momencie generacji losowany jest `target` z rozkładu $P(j \mid i)$ oraz obliczana jest trasa `path` z wykorzystaniem wybranego w konfiguracji algorytmu routingu (parametr: np. `dijkstra`, `astar`, docelowo również warianty ważone aktualnym stanem sieci).
 2. **Ograniczenie trasowania:** Algorytm wyznaczania `path` **nie może przechodzić przez pośrednie węzły typu `centroid`** (węzeł `centroid` może występować wyłącznie jako pierwszy wierzchołek `source` lub ostatni `target`).
 3. **Wejście do sieci:** Pojazd jest umieszczany na pierwszej krawędzi $e_0$ z `path` (z zadanym buforem wejściowym, jeśli początkowy segment jest zajęty).
 4. **Zakończenie podróży:** Pojazd uznaje się za obsłużony i usuwa z symulacji z chwilą, gdy ostatnią krawędzią $e_{k-1}$ ze swojego `path` wjedzie do węzła docelowego `target`. Wtedy rejestrowany jest rzeczywisty czas podróży:
