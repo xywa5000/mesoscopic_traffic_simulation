@@ -202,3 +202,114 @@ def test_transit_node_contraction_sums_lengths():
     assert edge["part_b"]["length_m"] == 50.0
     assert edge["part_a"]["length_m"] == pytest.approx(edge["total_length_m"] - 50.0, abs=1.0)
     assert edge["speed_limit_kmh"] == 140
+
+    # Verify _incident_bearings stays synchronized with merged EDGE_M_* edges
+    for node in graph["nodes"]:
+        incident = set(node["incoming_edge_ids"] + node["outgoing_edge_ids"])
+        assert set(node["_incident_bearings"].keys()) == incident
+        assert set(node["topology_clockwise"]) == incident
+
+
+def test_two_way_turn_lanes_backward_separation():
+    from scripts.utils.road_hierarchy import get_osmium_filter_expressions
+
+    exprs = get_osmium_filter_expressions("tertiary")
+    assert "n/highway=traffic_signals" in exprs
+
+    toy_twoway = {
+        "skeleton_nodes": {
+            "1": [17.0000, 51.0000],
+            "2": [17.0020, 51.0000],
+        },
+        "skeleton_ways": [
+            {
+                "id": 500,
+                "name": "Dwukierunkowa",
+                "highway": "primary",
+                "rank": 3,
+                "is_bridge": False,
+                "oneway": "no",
+                "lanes": 2,
+                "turn_lanes": "left|through",
+                "turn_lanes_backward": "through|right",
+                "maxspeed": "50",
+                "layer": 0,
+                "node_ids": [1, 2],
+                "coords": [[17.0000, 51.0000], [17.0020, 51.0000]],
+            }
+        ],
+        "centroids": [],
+        "external_entries": [],
+        "connectors": [],
+        "traffic_signals": [],
+    }
+
+    graph = build_simulation_graph(toy_twoway, cluster_radius_m=20.0, pocket_default_length_m=50.0)
+    assert len(graph["edges"]) == 2
+    fwd = next(e for e in graph["edges"] if e["coords"][0][0] < e["coords"][-1][0])
+    bwd = next(e for e in graph["edges"] if e["coords"][0][0] > e["coords"][-1][0])
+    assert fwd["part_b"]["lane_turns"] == ["left", "through"]
+    assert bwd["part_b"]["lane_turns"] == ["through", "right"]
+
+
+def test_snap_traffic_signals_along_approach():
+    from scripts.data_prep.build_simulation_graph import snap_traffic_signals_to_junctions
+
+    # One-way road: node 1 -> node 2 (signal at 30m before node 3) -> node 3
+    # Plus mid-block signal 120m from endpoints that must NOT snap
+    nodes_coords = {
+        1: (17.00000, 51.00000),
+        2: (17.00200, 51.00000),  # ~140m east of 1
+        3: (17.00240, 51.00000),  # ~28m east of 2
+        10: (17.01000, 51.00000),
+        11: (17.01200, 51.00000),  # ~140m east of 10
+        12: (17.01400, 51.00000),  # ~140m east of 11
+    }
+    skeleton_ways = [
+        {
+            "highway": "primary",
+            "oneway": "yes",
+            "node_ids": [1, 2, 3],
+        },
+        {
+            "highway": "primary",
+            "oneway": "no",
+            "node_ids": [10, 11, 12],
+        },
+    ]
+    candidate_nids = {1, 3, 10, 12}
+    snapped = snap_traffic_signals_to_junctions(
+        skeleton_ways=skeleton_ways,
+        candidate_nids=candidate_nids,
+        nodes_coords=nodes_coords,
+        traffic_signal_nids={2, 11},
+        signal_snap_radius_m=45.0,
+    )
+    assert 3 in snapped   # Downstream junction within 45m
+    assert 1 not in snapped
+    assert 10 not in snapped and 12 not in snapped  # >45m mid-block crosswalk does not snap
+
+
+def test_dual_carriageway_box_merges_into_single_intersection():
+    # 4 corners of a dual-carriageway intersection (~22m apart, diagonal ~31m)
+    # plus a separate intersection ~70m east that must stay distinct
+    nodes_coords = {
+        1: (17.00000, 51.00000),
+        2: (17.00031, 51.00000),  # ~22m east
+        3: (17.00000, 51.00020),  # ~22m north
+        4: (17.00031, 51.00020),  # ~31m diagonal
+        5: (17.00130, 51.00000),  # ~70m east of node 2 (separate junction)
+    }
+    node_layers = {k: 0 for k in nodes_coords}
+    clusters = cluster_intersection_nodes(
+        candidate_node_ids=set(nodes_coords.keys()),
+        nodes_coords=nodes_coords,
+        node_layers=node_layers,
+        traffic_signal_nids={1},
+        cluster_radius_m=35.0,
+    )
+    assert len(clusters) == 2
+    sizes = sorted(len(c["member_node_ids"]) for c in clusters)
+    assert sizes == [1, 4]
+    big = next(c for c in clusters if len(c["member_node_ids"]) == 4)
+    assert big["has_traffic_lights"] is True
