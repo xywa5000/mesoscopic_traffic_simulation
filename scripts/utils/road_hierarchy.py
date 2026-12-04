@@ -74,6 +74,13 @@ def get_osmium_filter_expression(cutoff: str) -> str:
     return f"w/highway={','.join(allowed_tags)}"
 
 
+def get_osmium_filter_expressions(cutoff: str) -> List[str]:
+    """
+    Generates osmium tags-filter expressions including both road ways and traffic signal nodes.
+    """
+    return [get_osmium_filter_expression(cutoff), "n/highway=traffic_signals"]
+
+
 def print_hierarchy_guide():
     """Prints a formatted guide to terminal showing available cutoff levels."""
     print("\n--- Dostępne poziomy odcięcia sieci drogowej (Cutoff levels) ---")
