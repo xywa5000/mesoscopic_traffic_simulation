@@ -206,7 +206,7 @@ def load_network_from_pbf(pbf_path: Path, max_rank: int):
 
         def node(self, n):
             if n.tags.get("highway") == "traffic_signals":
-                self.traffic_signals.add(n.ref)
+                self.traffic_signals.add(n.id)
 
         def way(self, w):
             hw = w.tags.get("highway")
@@ -246,6 +246,7 @@ def load_network_from_pbf(pbf_path: Path, max_rank: int):
             oneway = w.tags.get("oneway")
             lanes = w.tags.get("lanes")
             turn_lanes = w.tags.get("turn:lanes") or w.tags.get("turn:lanes:forward")
+            turn_lanes_backward = w.tags.get("turn:lanes:backward")
             maxspeed = w.tags.get("maxspeed")
             layer_tag = w.tags.get("layer")
             layer = 0
@@ -268,6 +269,7 @@ def load_network_from_pbf(pbf_path: Path, max_rank: int):
                     "oneway": oneway,
                     "lanes": lanes,
                     "turn_lanes": turn_lanes,
+                    "turn_lanes_backward": turn_lanes_backward,
                     "maxspeed": maxspeed,
                     "layer": layer,
                     "node_ids": node_ids,
@@ -278,6 +280,8 @@ def load_network_from_pbf(pbf_path: Path, max_rank: int):
     print(f"[*] Extracting network from: {pbf_path}...")
     handler.apply_file(str(pbf_path), locations=True, idx="flex_mem")
     print(f"[+] Loaded {len(handler.ways):,} ways, {len(handler.nodes):,} nodes, {len(handler.traffic_signals):,} traffic signals.")
+    if len(handler.traffic_signals) == 0:
+        print("[!] Warning: 0 traffic_signals found in PBF. Re-run `python scripts/data_prep/download_osm.py` to include `n/highway=traffic_signals`.")
     return handler.nodes, handler.ways, handler.traffic_signals
 
 
@@ -733,6 +737,7 @@ def contract_network_planar_faces(
                 "oneway": w.get("oneway"),
                 "lanes": w.get("lanes"),
                 "turn_lanes": w.get("turn_lanes"),
+                "turn_lanes_backward": w.get("turn_lanes_backward"),
                 "maxspeed": w.get("maxspeed"),
                 "layer": w.get("layer", 0),
                 "node_ids": w["node_ids"],
@@ -740,7 +745,7 @@ def contract_network_planar_faces(
             }
             for w in skeleton_ways
         ],
-        "traffic_signals": list(traffic_signals) if traffic_signals else [],
+        "traffic_signals": sorted(set(traffic_signals) & skeleton_node_ids) if traffic_signals else [],
         "centroids": contracted_centroids,
         "internal_gateways": [
             {"node_id": nid, "lon": nodes[nid][0], "lat": nodes[nid][1]}

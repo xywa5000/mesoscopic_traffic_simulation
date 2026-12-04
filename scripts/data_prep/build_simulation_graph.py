@@ -147,13 +147,19 @@ def cluster_intersection_nodes(
     node_layers: dict,
     traffic_signal_nids: set,
     cluster_radius_m: float = 20.0,
+    max_cluster_diameter_m: float = None,
 ):
     """
-    Clusters candidate intersection nodes into logical junctions using spatial grid indexing:
-    - Nodes are only grouped if distance <= cluster_radius_m
+    Clusters candidate intersection nodes into logical junctions using bounded-diameter
+    agglomerative merging on spatial grid indexing:
+    - Nodes are only grouped if centroid distance <= cluster_radius_m,
+    - Resulting cluster diameter <= max_cluster_diameter_m (default 1.8 * cluster_radius_m,
+      preventing runaway chaining along dense streets),
     - AND they share the EXACT same elevation layer.
     """
-    # Cell size in degrees (~20m)
+    if max_cluster_diameter_m is None:
+        max_cluster_diameter_m = max(cluster_radius_m, 1.8 * cluster_radius_m)
+
     cell_size_deg = max(0.0001, cluster_radius_m / 111000.0)
     grid = defaultdict(list)
 
@@ -168,39 +174,88 @@ def cluster_intersection_nodes(
         gy = int(lat / cell_size_deg)
         grid[(layer, gx, gy)].append(nid)
 
-    visited = set()
-    clusters = []
-
-    for nid in valid_nids:
-        if nid in visited:
-            continue
-
-        lon_a, lat_a = nodes_coords[nid]
-        layer_a = node_layers.get(nid, 0)
+    # Collect all same-layer candidate pairs within cluster_radius_m
+    pairs = []
+    for nid_a in valid_nids:
+        lon_a, lat_a = nodes_coords[nid_a]
+        layer_a = node_layers.get(nid_a, 0)
         gx = int(lon_a / cell_size_deg)
         gy = int(lat_a / cell_size_deg)
 
-        group = [nid]
-        visited.add(nid)
-
-        # Check 3x3 neighboring cells on the exact same layer
         for dx in (-1, 0, 1):
             for dy in (-1, 0, 1):
                 cell_key = (layer_a, gx + dx, gy + dy)
                 if cell_key not in grid:
                     continue
-                for other_nid in grid[cell_key]:
-                    if other_nid in visited:
+                for nid_b in grid[cell_key]:
+                    if (type(nid_a).__name__, str(nid_a)) >= (type(nid_b).__name__, str(nid_b)):
                         continue
-                    lon_b, lat_b = nodes_coords[other_nid]
-                    if haversine_distance(lon_a, lat_a, lon_b, lat_b) <= cluster_radius_m:
-                        group.append(other_nid)
-                        visited.add(other_nid)
+                    lon_b, lat_b = nodes_coords[nid_b]
+                    d = haversine_distance(lon_a, lat_a, lon_b, lat_b)
+                    if d <= cluster_radius_m:
+                        pairs.append((d, nid_a, nid_b))
 
-        avg_lon = sum(nodes_coords[n][0] for n in group) / len(group)
-        avg_lat = sum(nodes_coords[n][1] for n in group) / len(group)
+    pairs.sort(key=lambda item: item[0])
+
+    parent = {nid: nid for nid in valid_nids}
+    members = {nid: [nid] for nid in valid_nids}
+    centroids = {nid: nodes_coords[nid] for nid in valid_nids}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for _, a, b in pairs:
+        ra = find(a)
+        rb = find(b)
+        if ra == rb:
+            continue
+
+        ca = centroids[ra]
+        cb = centroids[rb]
+        if haversine_distance(ca[0], ca[1], cb[0], cb[1]) > cluster_radius_m:
+            continue
+
+        # Enforce maximum cluster diameter so divided intersections merge without chaining streets
+        ma = members[ra]
+        mb = members[rb]
+        exceeds_diameter = False
+        for na in ma:
+            la, lta = nodes_coords[na]
+            for nb in mb:
+                lb, ltb = nodes_coords[nb]
+                if haversine_distance(la, lta, lb, ltb) > max_cluster_diameter_m:
+                    exceeds_diameter = True
+                    break
+            if exceeds_diameter:
+                break
+
+        if exceeds_diameter:
+            continue
+
+        if len(ma) < len(mb):
+            ra, rb = rb, ra
+            ma, mb = mb, ma
+
+        parent[rb] = ra
+        ma.extend(mb)
+        del members[rb]
+        del centroids[rb]
+        centroids[ra] = (
+            sum(nodes_coords[n][0] for n in ma) / len(ma),
+            sum(nodes_coords[n][1] for n in ma) / len(ma),
+        )
+
+    clusters = []
+    for root in valid_nids:
+        if parent[root] != root:
+            continue
+        group = members[root]
+        avg_lon, avg_lat = centroids[root]
+        layer_a = node_layers.get(group[0], 0)
         has_signals = any(n in traffic_signal_nids for n in group)
-
         clusters.append({
             "member_node_ids": group,
             "layer": layer_a,
@@ -243,8 +298,6 @@ def contract_transit_nodes(
 
             node = sim_nodes[nid]
             if node["type"] in ("external_entry", "centroid"):
-                continue
-            if node.get("has_traffic_lights"):
                 continue
 
             inc = node["incoming_edge_ids"]
@@ -471,10 +524,6 @@ def classify_node_types(sim_nodes: dict, edges_list: list):
         if node["type"] in ("external_entry", "centroid"):
             continue
 
-        if node.get("has_traffic_lights"):
-            node["type"] = "signalized_intersection"
-            continue
-
         incident_eids = node["incoming_edge_ids"] + node["outgoing_edge_ids"]
         incident_edges = [edges_by_id[eid] for eid in incident_eids if eid in edges_by_id]
         hw_classes = {e.get("highway") for e in incident_edges}
@@ -484,6 +533,14 @@ def classify_node_types(sim_nodes: dict, edges_list: list):
         distinct_neighbors = set()
         for e in incident_edges:
             distinct_neighbors.add(e["from_node"] if e["to_node"] == nid else e["to_node"])
+
+        if node.get("has_traffic_lights"):
+            if len(distinct_neighbors) == 2:
+                # Straight-road pedestrian crossing / uncontracted split, not an intersection
+                node["has_traffic_lights"] = False
+            else:
+                node["type"] = "signalized_intersection"
+                continue
 
         if has_motorway and len(distinct_neighbors) >= 2:
             node["type"] = "merge_diverge"
@@ -514,12 +571,94 @@ def recompute_clockwise_topology(sim_nodes: dict, edges_list: list):
                     bearings[eid] = compute_bearing(coords[-1][0], coords[-1][1], coords[-2][0], coords[-2][1])
 
         node["topology_clockwise"] = sorted(bearings.keys(), key=lambda k: bearings[k])
+        node["_incident_bearings"] = bearings
+
+
+def _parse_oneway_flags(way: dict) -> tuple[bool, bool]:
+    """Determines (is_oneway, is_reverse) from OSM way tags."""
+    hw = way.get("highway", "primary")
+    oneway_val = str(way.get("oneway", "")).strip().lower()
+
+    if oneway_val in ("yes", "1", "true"):
+        return True, False
+    if oneway_val in ("-1", "reverse"):
+        return True, True
+    if hw in ("motorway", "motorway_link"):
+        return (oneway_val != "no"), False
+    return False, False
+
+
+def snap_traffic_signals_to_junctions(
+    skeleton_ways: list,
+    candidate_nids: set,
+    nodes_coords: dict,
+    traffic_signal_nids: set,
+    signal_snap_radius_m: float = 45.0,
+    target_nids: set = None,
+) -> set:
+    """
+    Propagates OSM approach traffic_signal nodes (typically mapped at stop lines
+    15-45m before an intersection) along their roadway segment to the controlled
+    junction node:
+    - On one-way segments, snaps strictly to the downstream endpoint (within radius).
+    - On two-way segments, snaps to the closer endpoint (within radius).
+    - If target_nids is provided, snaps only onto nodes in target_nids (true junctions).
+    """
+    if not traffic_signal_nids or signal_snap_radius_m <= 0.0:
+        return set(traffic_signal_nids)
+
+    allowed_targets = candidate_nids if target_nids is None else target_nids
+    snapped = set(traffic_signal_nids)
+
+    for w in skeleton_ways:
+        nids = w.get("node_ids", [])
+        if len(nids) < 2:
+            continue
+
+        is_oneway, is_reverse = _parse_oneway_flags(w)
+        sub_nids = [nids[0]]
+
+        for i in range(1, len(nids)):
+            nid = nids[i]
+            sub_nids.append(nid)
+
+            if nid in candidate_nids or i == len(nids) - 1:
+                u_nid, v_nid = sub_nids[0], sub_nids[-1]
+                u_coord = nodes_coords.get(u_nid)
+                v_coord = nodes_coords.get(v_nid)
+
+                for sn in sub_nids:
+                    if sn not in traffic_signal_nids:
+                        continue
+                    sn_coord = nodes_coords.get(sn)
+                    if not sn_coord:
+                        continue
+
+                    du = haversine_distance(sn_coord[0], sn_coord[1], u_coord[0], u_coord[1]) if u_coord else float("inf")
+                    dv = haversine_distance(sn_coord[0], sn_coord[1], v_coord[0], v_coord[1]) if v_coord else float("inf")
+
+                    if is_oneway and not is_reverse:
+                        if dv <= signal_snap_radius_m and v_nid in allowed_targets:
+                            snapped.add(v_nid)
+                    elif is_oneway and is_reverse:
+                        if du <= signal_snap_radius_m and u_nid in allowed_targets:
+                            snapped.add(u_nid)
+                    else:
+                        if du <= dv and du <= signal_snap_radius_m and u_nid in allowed_targets:
+                            snapped.add(u_nid)
+                        elif dv < du and dv <= signal_snap_radius_m and v_nid in allowed_targets:
+                            snapped.add(v_nid)
+
+                sub_nids = [nid]
+
+    return snapped
 
 
 def build_simulation_graph(
     contracted_data: dict,
-    cluster_radius_m: float = 20.0,
+    cluster_radius_m: float = 35.0,
     pocket_default_length_m: float = 50.0,
+    signal_snap_radius_m: float = 45.0,
 ) -> dict:
     """
     Main transformation pipeline:
@@ -546,6 +685,7 @@ def build_simulation_graph(
     node_layers = {}
     node_way_count = defaultdict(int)
     node_highway_types = defaultdict(set)
+    skeleton_adj = defaultdict(set)
     way_endpoints = set()
 
     for w in skeleton_ways:
@@ -555,11 +695,16 @@ def build_simulation_graph(
         if nids:
             way_endpoints.add(nids[0])
             way_endpoints.add(nids[-1])
-        for nid in nids:
+        for i, nid in enumerate(nids):
             node_layers[nid] = max(node_layers.get(nid, 0), layer)
             node_way_count[nid] += 1
             if hw:
                 node_highway_types[nid].add(hw)
+            if i + 1 < len(nids):
+                skeleton_adj[nid].add(nids[i + 1])
+                skeleton_adj[nids[i + 1]].add(nid)
+
+    true_junction_nids = {nid for nid, nbrs in skeleton_adj.items() if len(nbrs) >= 3}
 
     # Candidate nodes for intersection clustering:
     # 1. Way endpoints
@@ -582,12 +727,25 @@ def build_simulation_graph(
         elif "node_id" in e:
             candidate_nids.add(e["node_id"])
 
+    snapped_signal_set = snap_traffic_signals_to_junctions(
+        skeleton_ways=skeleton_ways,
+        candidate_nids=candidate_nids,
+        nodes_coords=nodes_coords,
+        traffic_signal_nids=traffic_signal_set,
+        signal_snap_radius_m=signal_snap_radius_m,
+        target_nids=true_junction_nids,
+    )
+    print(
+        f"[*] Snapped OSM traffic signals along approaches (radius={signal_snap_radius_m}m): "
+        f"{len(traffic_signal_set):,} raw -> {len(snapped_signal_set & candidate_nids):,} junction nodes."
+    )
+
     print(f"[*] Clustering {len(candidate_nids):,} candidate junction nodes (radius={cluster_radius_m}m)...")
     clusters = cluster_intersection_nodes(
         candidate_node_ids=candidate_nids,
         nodes_coords=nodes_coords,
         node_layers=node_layers,
-        traffic_signal_nids=traffic_signal_set,
+        traffic_signal_nids=snapped_signal_set,
         cluster_radius_m=cluster_radius_m,
     )
     print(f"[+] Formed {len(clusters):,} consolidated intersection junctions.")
@@ -748,24 +906,12 @@ def build_simulation_graph(
         name = w.get("name")
         nids = w["node_ids"]
         coords = w["coords"]
-        oneway_val = str(w.get("oneway", "")).strip().lower()
         maxspeed_val = w.get("maxspeed")
         lanes_val = w.get("lanes")
-        turn_lanes_val = w.get("turn_lanes")
+        turn_lanes_fwd = w.get("turn_lanes")
+        turn_lanes_bwd = w.get("turn_lanes_backward")
 
-        # Determine oneway
-        if oneway_val in ("yes", "1", "true"):
-            is_oneway = True
-            is_reverse = False
-        elif oneway_val in ("-1", "reverse"):
-            is_oneway = True
-            is_reverse = True
-        elif hw in ("motorway", "motorway_link"):
-            is_oneway = (oneway_val != "no")
-            is_reverse = False
-        else:
-            is_oneway = False
-            is_reverse = False
+        is_oneway, is_reverse = _parse_oneway_flags(w)
 
         speed_limit = parse_speed_limit(maxspeed_val, hw)
         lanes_count = parse_lanes_count(lanes_val, hw, is_oneway)
@@ -795,20 +941,21 @@ def build_simulation_graph(
                             coords=sub_coords,
                             speed_limit=speed_limit,
                             lanes_count=lanes_count,
-                            turn_lanes_tag=turn_lanes_val,
+                            turn_lanes_tag=turn_lanes_fwd,
                             highway_class=hw,
                             road_name=name,
                         )
                     if not is_oneway or is_reverse:
                         # Add reverse directed edge
                         rev_coords = list(reversed(sub_coords))
+                        rev_turn_lanes = turn_lanes_bwd if not is_reverse else (turn_lanes_bwd or turn_lanes_fwd)
                         add_directed_edge(
                             u=v_cluster,
                             v=u_cluster,
                             coords=rev_coords,
                             speed_limit=speed_limit,
                             lanes_count=lanes_count,
-                            turn_lanes_tag=turn_lanes_val,
+                            turn_lanes_tag=rev_turn_lanes,
                             highway_class=hw,
                             road_name=name,
                         )
@@ -1080,14 +1227,20 @@ def main():
     parser.add_argument(
         "--cluster-radius",
         type=float,
-        default=20.0,
-        help="Intersection clustering radius in meters (default: 20.0m)",
+        default=35.0,
+        help="Intersection clustering radius in meters (default: 35.0m)",
     )
     parser.add_argument(
         "--pocket-length",
         type=float,
         default=50.0,
         help="Default approach pocket (Part B) length in meters (default: 50.0m)",
+    )
+    parser.add_argument(
+        "--signal-snap-radius",
+        type=float,
+        default=45.0,
+        help="Max distance along approach edge to snap OSM traffic_signals to junction (default: 45.0m)",
     )
     parser.add_argument(
         "--plot-preview",
@@ -1110,6 +1263,7 @@ def main():
         contracted_data=contracted_data,
         cluster_radius_m=args.cluster_radius,
         pocket_default_length_m=args.pocket_length,
+        signal_snap_radius_m=args.signal_snap_radius,
     )
 
     print(f"[*] Saving simulation network graph -> {args.output}...")

@@ -27,7 +27,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from scripts.utils.road_hierarchy import (
     CUTOFF_CHOICES,
     ROAD_HIERARCHY_LEVELS,
-    get_osmium_filter_expression,
+    get_osmium_filter_expressions,
     print_hierarchy_guide,
 )
 
@@ -86,16 +86,16 @@ def filter_vehicular_network(source_pbf: Path, target_pbf: Path, cutoff: str = "
         print("[!] Warning: `osmium` CLI tool not found. Skipping tags filtering.")
         return False
 
-    filter_expr = get_osmium_filter_expression(cutoff)
+    filter_exprs = get_osmium_filter_expressions(cutoff)
     level_desc = ROAD_HIERARCHY_LEVELS[cutoff]["name_pl"]
     print(f"[*] Filtering road network with cutoff '{cutoff}' ({level_desc})...")
-    print(f"    Filter expression: {filter_expr}")
+    print(f"    Filter expressions: {' '.join(filter_exprs)}")
 
     cmd = [
         osmium_bin,
         "tags-filter",
         str(source_pbf),
-        filter_expr,
+        *filter_exprs,
         "-o",
         str(target_pbf),
         "--overwrite",
