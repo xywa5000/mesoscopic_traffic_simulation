@@ -121,18 +121,46 @@ def filter_largest_connected_component(skeleton_ways: list, nodes: dict):
     return retained_ways, lcc, dropped_info
 
 
-def cluster_gateways(gateway_nodes: list, nodes_dict: dict, cluster_radius_m: float = 45.0) -> list:
+def cluster_gateways(
+    gateway_nodes: list,
+    nodes_dict: dict,
+    cluster_radius_m: float = 45.0,
+    gw_names: dict = None,
+    minor_adj: dict = None,
+) -> list:
     """
-    Deduplicates and clusters gateway nodes that are close to each other
-    (e.g. multiple vertices along the same curve or opposite sides of a divided avenue).
-    Returns a list of representative gateway node IDs.
+    Deduplicates and clusters gateway nodes ONLY when they belong to the same
+    divided street entrance (same street name within cluster_radius_m, or
+    connected within <= 2 hops in minor_adj and <= 15m apart).
+    Distinct nearby residential streets are kept separate to preserve road-network
+    connection count.
+    Returns a list of representative gateway node IDs (or merged groups if gw_names/minor_adj used).
     """
     if not gateway_nodes:
         return []
 
-    valid_nodes = [nid for nid in gateway_nodes if nid in nodes_dict]
+    valid_nodes = sorted(
+        (nid for nid in set(gateway_nodes) if nid in nodes_dict),
+        key=lambda x: str(x),
+    )
     if len(valid_nodes) <= 1:
         return valid_nodes
+
+    def _same_entrance(nid_a, nid_b, dist_m: float) -> bool:
+        if gw_names is None and minor_adj is None:
+            return dist_m <= cluster_radius_m
+        names_a = (gw_names or {}).get(nid_a, set())
+        names_b = (gw_names or {}).get(nid_b, set())
+        if names_a and names_b and (names_a & names_b):
+            return dist_m <= cluster_radius_m
+        if minor_adj is not None and dist_m <= 15.0:
+            nbrs_a = minor_adj.get(nid_a, set())
+            if nid_b in nbrs_a:
+                return True
+            for mid in nbrs_a:
+                if nid_b in minor_adj.get(mid, set()):
+                    return True
+        return False
 
     clusters = []
     used = set()
@@ -148,12 +176,144 @@ def cluster_gateways(gateway_nodes: list, nodes_dict: dict, cluster_radius_m: fl
             if nid_b in used:
                 continue
             lon_b, lat_b = nodes_dict[nid_b]
-            if haversine_distance(lon_a, lat_a, lon_b, lat_b) <= cluster_radius_m:
+            d = haversine_distance(lon_a, lat_a, lon_b, lat_b)
+            if _same_entrance(nid_a, nid_b, d):
                 cluster.append(nid_b)
                 used.add(nid_b)
         clusters.append(cluster)
 
     return [c[0] for c in clusters]
+
+
+def split_minor_ways_at_skeleton(minor_ways: list, skeleton_node_ids: set) -> list:
+    """
+    Slices any minor_way at intermediate skeleton nodes so each sub-segment
+    belongs cleanly to a single urban block face without straddling boundaries.
+    """
+    split_ways = []
+    for w in minor_ways:
+        nids = w.get("node_ids", [])
+        coords = w.get("coords", [])
+        if len(nids) < 2 or len(coords) != len(nids):
+            continue
+
+        start_idx = 0
+        for i in range(1, len(nids)):
+            if nids[i] in skeleton_node_ids or i == len(nids) - 1:
+                if i > start_idx:
+                    sub_w = dict(w)
+                    sub_w["node_ids"] = nids[start_idx:i + 1]
+                    sub_w["coords"] = coords[start_idx:i + 1]
+                    split_ways.append(sub_w)
+                start_idx = i
+    return split_ways
+
+
+def extract_face_gateways(
+    f_ways: list,
+    allowed_skeleton_nids: set,
+    nodes_dict: dict,
+    cluster_radius_m: float = 45.0,
+) -> list:
+    """
+    Extracts skeleton gateway connections for a block's minor streets, preserving
+    the real street connection count and oneway directionality (can_enter_block / can_exit_block).
+    Returns list of dicts: {"node_id", "can_enter_block", "can_exit_block"}.
+    """
+    if not f_ways:
+        return []
+
+    minor_adj = defaultdict(set)
+    gw_names = defaultdict(set)
+    gw_dirs = {}  # nid -> [can_enter, can_exit]
+
+    for w in f_ways:
+        nids = w.get("node_ids", [])
+        if len(nids) < 2:
+            continue
+
+        ow_val = str(w.get("oneway") or "").strip().lower()
+        is_ow = ow_val in ("yes", "1", "true", "-1", "reverse")
+        is_rev = ow_val in ("-1", "reverse")
+        w_name = w.get("name")
+
+        for i in range(len(nids) - 1):
+            a, b = nids[i], nids[i + 1]
+            minor_adj[a].add(b)
+            minor_adj[b].add(a)
+
+        for i, nid in enumerate(nids):
+            if nid not in allowed_skeleton_nids or nid not in nodes_dict:
+                continue
+            if w_name:
+                gw_names[nid].add(w_name)
+            entry = gw_dirs.setdefault(nid, [False, False])
+
+            # Segment going out from skeleton node into block (nid -> nids[i+1])
+            if i + 1 < len(nids):
+                if not is_ow:
+                    entry[0] = True
+                    entry[1] = True
+                elif not is_rev:
+                    entry[0] = True
+                else:
+                    entry[1] = True
+
+            # Segment coming from block into skeleton node (nids[i-1] -> nid)
+            if i - 1 >= 0:
+                if not is_ow:
+                    entry[0] = True
+                    entry[1] = True
+                elif not is_rev:
+                    entry[1] = True
+                else:
+                    entry[0] = True
+
+    if not gw_dirs:
+        return []
+
+    raw_gws = sorted(gw_dirs.keys(), key=lambda x: str(x))
+
+    def _same_entrance(nid_a, nid_b, dist_m: float) -> bool:
+        na = gw_names.get(nid_a, set())
+        nb = gw_names.get(nid_b, set())
+        if na and nb and (na & nb):
+            return dist_m <= cluster_radius_m
+        if dist_m <= 15.0:
+            nbrs_a = minor_adj.get(nid_a, set())
+            if nid_b in nbrs_a:
+                return True
+            for mid in nbrs_a:
+                if nid_b in minor_adj.get(mid, set()):
+                    return True
+        return False
+
+    used = set()
+    result = []
+    for i, nid_a in enumerate(raw_gws):
+        if nid_a in used:
+            continue
+        used.add(nid_a)
+        can_enter, can_exit = gw_dirs[nid_a]
+        lon_a, lat_a = nodes_dict[nid_a]
+
+        for nid_b in raw_gws[i + 1:]:
+            if nid_b in used:
+                continue
+            lon_b, lat_b = nodes_dict[nid_b]
+            d = haversine_distance(lon_a, lat_a, lon_b, lat_b)
+            if _same_entrance(nid_a, nid_b, d):
+                used.add(nid_b)
+                can_enter = can_enter or gw_dirs[nid_b][0]
+                can_exit = can_exit or gw_dirs[nid_b][1]
+
+        result.append({
+            "node_id": nid_a,
+            "can_enter_block": can_enter,
+            "can_exit_block": can_exit,
+        })
+
+    return result
 
 
 def cluster_entry_points(entry_nodes: list, nodes_dict: dict, cluster_radius_m: float = 180.0) -> list:
@@ -203,10 +363,14 @@ def load_network_from_pbf(pbf_path: Path, max_rank: int):
             self.nodes = {}
             self.ways = []
             self.traffic_signals = set()
+            self.traffic_signal_directions = {}
 
         def node(self, n):
             if n.tags.get("highway") == "traffic_signals":
                 self.traffic_signals.add(n.id)
+                sig_dir = n.tags.get("traffic_signals:direction")
+                if sig_dir:
+                    self.traffic_signal_directions[n.id] = sig_dir.strip().lower()
 
         def way(self, w):
             hw = w.tags.get("highway")
@@ -244,6 +408,7 @@ def load_network_from_pbf(pbf_path: Path, max_rank: int):
                 is_bridge = True
 
             oneway = w.tags.get("oneway")
+            junction = w.tags.get("junction")
             lanes = w.tags.get("lanes")
             turn_lanes = w.tags.get("turn:lanes") or w.tags.get("turn:lanes:forward")
             turn_lanes_backward = w.tags.get("turn:lanes:backward")
@@ -267,6 +432,7 @@ def load_network_from_pbf(pbf_path: Path, max_rank: int):
                     "rank": matched_rank,
                     "is_bridge": is_bridge,
                     "oneway": oneway,
+                    "junction": junction,
                     "lanes": lanes,
                     "turn_lanes": turn_lanes,
                     "turn_lanes_backward": turn_lanes_backward,
@@ -282,7 +448,55 @@ def load_network_from_pbf(pbf_path: Path, max_rank: int):
     print(f"[+] Loaded {len(handler.ways):,} ways, {len(handler.nodes):,} nodes, {len(handler.traffic_signals):,} traffic signals.")
     if len(handler.traffic_signals) == 0:
         print("[!] Warning: 0 traffic_signals found in PBF. Re-run `python scripts/data_prep/download_osm.py` to include `n/highway=traffic_signals`.")
-    return handler.nodes, handler.ways, handler.traffic_signals
+    return handler.nodes, handler.ways, handler.traffic_signals, handler.traffic_signal_directions
+
+
+def propagate_minor_signals_to_skeleton(
+    minor_ways: list,
+    skeleton_node_ids: set,
+    nodes: dict,
+    traffic_signals: set,
+    max_dist_m: float = 45.0,
+) -> set:
+    """
+    Propagates traffic_signals nodes mapped on minor/residential approach streets
+    (up to max_dist_m along the street polyline) onto their skeleton gateway node.
+    """
+    if not traffic_signals or not minor_ways or max_dist_m <= 0.0:
+        return set()
+
+    import heapq
+
+    minor_adj = defaultdict(list)
+    for w in minor_ways:
+        nids = w["node_ids"]
+        for i in range(len(nids) - 1):
+            u, v = nids[i], nids[i + 1]
+            if u in nodes and v in nodes:
+                d = haversine_distance(nodes[u][0], nodes[u][1], nodes[v][0], nodes[v][1])
+                minor_adj[u].append((v, d))
+                minor_adj[v].append((u, d))
+
+    propagated = set()
+    for sig_nid in traffic_signals:
+        if sig_nid in skeleton_node_ids or sig_nid not in minor_adj:
+            continue
+        dist_map = {sig_nid: 0.0}
+        heap = [(0.0, sig_nid)]
+        while heap:
+            cur_d, cur = heapq.heappop(heap)
+            if cur_d > dist_map.get(cur, float("inf")):
+                continue
+            if cur in skeleton_node_ids:
+                propagated.add(cur)
+                continue
+            for nbr, step_d in minor_adj[cur]:
+                nd = cur_d + step_d
+                if nd <= max_dist_m and nd < dist_map.get(nbr, float("inf")):
+                    dist_map[nbr] = nd
+                    heapq.heappush(heap, (nd, nbr))
+
+    return propagated
 
 
 def contract_network_planar_faces(
@@ -295,6 +509,7 @@ def contract_network_planar_faces(
     max_entry_border_dist_m: float = 1500.0,
     filter_lcc: bool = True,
     traffic_signals: set = None,
+    traffic_signal_directions: dict = None,
 ):
     """
     Planar-face network contraction and boundary entry detection:
@@ -352,30 +567,42 @@ def contract_network_planar_faces(
 
     valid_faces = []
     for f in faces:
-        if 0.0000005 < f.area < 0.02:  # ~5000 m2 up to ~20 km2
+        if 0.0000005 < f.area < 0.05:  # ~5000 m2 up to ~50 km2 (excludes tiny median slivers)
             valid_faces.append(f)
     print(f"[+] Retained {len(valid_faces):,} realistic urban block faces.")
 
     # 3. Spatial indexing of faces
     face_tree = STRtree(valid_faces)
 
-    # 4. Assign minor ways to faces
+    # 4. Split minor ways at skeleton nodes and assign each segment to its true block face
+    split_minor = split_minor_ways_at_skeleton(minor_ways, skeleton_node_ids)
     face_minor_ways = defaultdict(list)
     face_minor_nodes = defaultdict(set)
     unassigned_minor_ways = []
 
-    for w in minor_ways:
+    for w in split_minor:
         line = LineString(w["coords"])
-        cand_idx = face_tree.query(line.centroid)
-        assigned = False
+        mid_pt = line.interpolate(0.5, normalized=True)
+        cand_idx = face_tree.query(line)
+
+        chosen_idx = None
         for idx in cand_idx:
-            face = valid_faces[idx]
-            if face.contains(line.centroid) or face.intersects(line):
-                face_minor_ways[idx].append(w)
-                face_minor_nodes[idx].update(w["node_ids"])
-                assigned = True
+            if valid_faces[idx].contains(mid_pt):
+                chosen_idx = idx
                 break
-        if not assigned:
+
+        if chosen_idx is None:
+            best_len = 1e-8
+            for idx in cand_idx:
+                inter_len = valid_faces[idx].intersection(line).length
+                if inter_len > best_len:
+                    best_len = inter_len
+                    chosen_idx = idx
+
+        if chosen_idx is not None:
+            face_minor_ways[chosen_idx].append(w)
+            face_minor_nodes[chosen_idx].update(w["node_ids"])
+        else:
             unassigned_minor_ways.append(w)
 
     print(f"[*] Assigned minor streets to {len(face_minor_ways):,} distinct urban faces.")
@@ -440,15 +667,21 @@ def contract_network_planar_faces(
                                 q.append(nbr)
 
                     c_m_nodes = c.intersection(internal_nids)
-                    c_gws = c.intersection(skeleton_node_ids)
+                    c_gws = c.intersection(urban_skeleton_node_ids)
                     if c_m_nodes and c_gws:
-                        c_deduped_gws = cluster_gateways(list(c_gws), nodes, cluster_radius_m=cluster_radius_m)
-                        if c_deduped_gws:
-                            c_ways = [w for w in f_ways if any(nid in c_m_nodes for nid in w["node_ids"])]
+                        c_ways = [w for w in f_ways if any(nid in c_m_nodes for nid in w["node_ids"])]
+                        c_gw_specs = extract_face_gateways(
+                            f_ways=c_ways,
+                            allowed_skeleton_nids=urban_skeleton_node_ids,
+                            nodes_dict=nodes,
+                            cluster_radius_m=cluster_radius_m,
+                        )
+                        if c_gw_specs:
                             sub_clusters.append({
                                 "minor_ways": c_ways,
                                 "minor_nodes": c_m_nodes,
-                                "gateways": c_deduped_gws,
+                                "gateway_specs": c_gw_specs,
+                                "gateways": [g["node_id"] for g in c_gw_specs],
                             })
 
         if len(sub_clusters) > 1:
@@ -456,6 +689,7 @@ def contract_network_planar_faces(
             # Multiple bank clusters (e.g. North bank vs South bank)
             for sc in sub_clusters:
                 sc_minor_nodes = sc["minor_nodes"]
+                sc_gw_specs = sc["gateway_specs"]
                 sc_gws = sc["gateways"]
                 sc_ways = sc["minor_ways"]
 
@@ -509,7 +743,8 @@ def contract_network_planar_faces(
                     "gateway_node_ids": sc_gws,
                 })
 
-                for gw_nid in sc_gws:
+                for gw_spec in sc_gw_specs:
+                    gw_nid = gw_spec["node_id"]
                     internal_gateway_nodes.add(gw_nid)
                     gw_lon, gw_lat = nodes[gw_nid]
                     dist = haversine_distance(c_lon, c_lat, gw_lon, gw_lat)
@@ -518,11 +753,19 @@ def contract_network_planar_faces(
                         "to": gw_nid,
                         "length_m": round(dist, 2),
                         "highway": "centroid_connector",
+                        "can_enter_block": gw_spec["can_enter_block"],
+                        "can_exit_block": gw_spec["can_exit_block"],
                         "coords": [(c_lon, c_lat), (gw_lon, gw_lat)],
                     })
         else:
             # Single centroid (normal face or minor streets only present on one bank)
-            deduped_gateways = cluster_gateways(raw_gateways, nodes, cluster_radius_m=cluster_radius_m)
+            gw_specs = extract_face_gateways(
+                f_ways=f_ways,
+                allowed_skeleton_nids=urban_skeleton_node_ids,
+                nodes_dict=nodes,
+                cluster_radius_m=cluster_radius_m,
+            )
+            deduped_gateways = [g["node_id"] for g in gw_specs]
             if not deduped_gateways:
                 continue
 
@@ -562,7 +805,8 @@ def contract_network_planar_faces(
                 "gateway_node_ids": deduped_gateways,
             })
 
-            for gw_nid in deduped_gateways:
+            for gw_spec in gw_specs:
+                gw_nid = gw_spec["node_id"]
                 internal_gateway_nodes.add(gw_nid)
                 gw_lon, gw_lat = nodes[gw_nid]
                 dist = haversine_distance(c_lon, c_lat, gw_lon, gw_lat)
@@ -571,10 +815,12 @@ def contract_network_planar_faces(
                     "to": gw_nid,
                     "length_m": round(dist, 2),
                     "highway": "centroid_connector",
+                    "can_enter_block": gw_spec["can_enter_block"],
+                    "can_exit_block": gw_spec["can_exit_block"],
                     "coords": [(c_lon, c_lat), (gw_lon, gw_lat)],
                 })
 
-    # 6. Handle peripheral unassigned roads
+    # 6. Handle peripheral unassigned roads (restricted to urban skeleton nodes, never motorways!)
     if unassigned_minor_ways:
         p_adj = defaultdict(set)
         for w in unassigned_minor_ways:
@@ -584,7 +830,6 @@ def contract_network_planar_faces(
                 p_adj[nids[i + 1]].add(nids[i])
 
         p_visited = set()
-        p_comp_idx = 0
         for start in p_adj:
             if start not in p_visited:
                 comp = set()
@@ -598,10 +843,17 @@ def contract_network_planar_faces(
                             p_visited.add(nbr)
                             queue.append(nbr)
 
-                raw_gw = list(comp.intersection(skeleton_node_ids))
-                if not raw_gw:
-                    continue
-                deduped_gw = cluster_gateways(raw_gw, nodes, cluster_radius_m=cluster_radius_m)
+                comp_ways = [
+                    w for w in unassigned_minor_ways
+                    if any(nid in comp for nid in w["node_ids"])
+                ]
+                gw_specs = extract_face_gateways(
+                    f_ways=comp_ways,
+                    allowed_skeleton_nids=urban_skeleton_node_ids,
+                    nodes_dict=nodes,
+                    cluster_radius_m=cluster_radius_m,
+                )
+                deduped_gw = [g["node_id"] for g in gw_specs]
                 if not deduped_gw:
                     continue
 
@@ -615,6 +867,16 @@ def contract_network_planar_faces(
                 p_cid = f"centroid_{centroid_idx}"
                 p_short_id = f"C{centroid_idx}"
 
+                total_len = sum(
+                    haversine_distance(c[k][0], c[k][1], c[k + 1][0], c[k + 1][1])
+                    for w in comp_ways
+                    for c in [w["coords"]]
+                    for k in range(len(c) - 1)
+                )
+                interior_nodes = comp - skeleton_node_ids
+                if not interior_nodes and total_len < 60.0:
+                    continue  # Skip short median-crossing slivers between skeleton carriageways
+
                 contracted_centroids.append({
                     "id": p_cid,
                     "short_id": p_short_id,
@@ -622,13 +884,14 @@ def contract_network_planar_faces(
                     "lat": p_lat,
                     "type": "peripheral_centroid",
                     "bounding_streets": [],
-                    "internal_ways_count": 0,
-                    "internal_road_length_m": 0.0,
+                    "internal_ways_count": len(comp_ways),
+                    "internal_road_length_m": round(total_len, 2),
                     "gateway_count": len(deduped_gw),
                     "gateway_node_ids": deduped_gw,
                 })
 
-                for gw_nid in deduped_gw:
+                for gw_spec in gw_specs:
+                    gw_nid = gw_spec["node_id"]
                     internal_gateway_nodes.add(gw_nid)
                     gw_lon, gw_lat = nodes[gw_nid]
                     dist = haversine_distance(p_lon, p_lat, gw_lon, gw_lat)
@@ -637,6 +900,8 @@ def contract_network_planar_faces(
                         "to": gw_nid,
                         "length_m": round(dist, 2),
                         "highway": "centroid_connector",
+                        "can_enter_block": gw_spec["can_enter_block"],
+                        "can_exit_block": gw_spec["can_exit_block"],
                         "coords": [(p_lon, p_lat), (gw_lon, gw_lat)],
                     })
 
@@ -735,6 +1000,7 @@ def contract_network_planar_faces(
                 "rank": w["rank"],
                 "is_bridge": w.get("is_bridge", False),
                 "oneway": w.get("oneway"),
+                "junction": w.get("junction"),
                 "lanes": w.get("lanes"),
                 "turn_lanes": w.get("turn_lanes"),
                 "turn_lanes_backward": w.get("turn_lanes_backward"),
@@ -745,7 +1011,20 @@ def contract_network_planar_faces(
             }
             for w in skeleton_ways
         ],
-        "traffic_signals": sorted(set(traffic_signals) & skeleton_node_ids) if traffic_signals else [],
+        "traffic_signals": sorted(
+            (set(traffic_signals) & skeleton_node_ids)
+            | propagate_minor_signals_to_skeleton(
+                minor_ways=minor_ways,
+                skeleton_node_ids=skeleton_node_ids,
+                nodes=nodes,
+                traffic_signals=set(traffic_signals),
+            )
+        ) if traffic_signals else [],
+        "traffic_signal_directions": {
+            str(nid): sig_dir
+            for nid, sig_dir in (traffic_signal_directions or {}).items()
+            if nid in skeleton_node_ids
+        },
         "centroids": contracted_centroids,
         "internal_gateways": [
             {"node_id": nid, "lon": nodes[nid][0], "lat": nodes[nid][1]}
@@ -783,7 +1062,7 @@ def plot_contracted_preview(simplified_graph: dict, output_path: Path):
 
     for labeled, target_path in [(False, output_path), (True, labeled_path)]:
         print(f"[*] Rendering {'LABELED' if labeled else 'CLEAN'} preview -> {target_path}...")
-        fig, ax = plt.subplots(figsize=(18, 18), facecolor="#0c0c0c")
+        fig, ax = plt.subplots(figsize=(24, 24), facecolor="#0c0c0c")
         ax.set_facecolor("#0c0c0c")
 
         # 1. Skeleton ways (Arterial network)
@@ -791,7 +1070,7 @@ def plot_contracted_preview(simplified_graph: dict, output_path: Path):
         lc_skeleton = LineCollection(
             skeleton_lines,
             colors="#2f70e0",
-            linewidths=1.05,
+            linewidths=0.75,
             alpha=0.8,
             zorder=2,
         )
@@ -802,9 +1081,9 @@ def plot_contracted_preview(simplified_graph: dict, output_path: Path):
         lc_connectors = LineCollection(
             connector_lines,
             colors="#e0a000",
-            linewidths=0.75,
+            linewidths=0.5,
             linestyles="--",
-            alpha=0.68,
+            alpha=0.65,
             zorder=3,
         )
         ax.add_collection(lc_connectors)
@@ -817,7 +1096,7 @@ def plot_contracted_preview(simplified_graph: dict, output_path: Path):
                 gw_lons,
                 gw_lats,
                 color="#ffbe0b",
-                s=9,
+                s=5,
                 alpha=0.8,
                 zorder=4,
                 edgecolors="none",
@@ -831,11 +1110,11 @@ def plot_contracted_preview(simplified_graph: dict, output_path: Path):
                 c_lons,
                 c_lats,
                 color="#ff006e",
-                s=24,
+                s=14,
                 alpha=0.95,
                 zorder=5,
                 edgecolors="white",
-                linewidths=0.5,
+                linewidths=0.4,
             )
 
             ext_lons = [e["lon"] for e in entries]
@@ -845,32 +1124,32 @@ def plot_contracted_preview(simplified_graph: dict, output_path: Path):
                     ext_lons,
                     ext_lats,
                     color="#00f5d4",
-                    s=65,
+                    s=45,
                     alpha=1.0,
                     zorder=6,
                     edgecolors="white",
-                    linewidths=1.2,
+                    linewidths=1.0,
                 )
         else:
             # Labeled version: small markers + text labels
             c_lons = [c["lon"] for c in centroids]
             c_lats = [c["lat"] for c in centroids]
-            ax.scatter(c_lons, c_lats, color="#ff006e", s=18, alpha=0.75, zorder=5)
+            ax.scatter(c_lons, c_lats, color="#ff006e", s=10, alpha=0.75, zorder=5)
 
             ext_lons = [e["lon"] for e in entries]
             ext_lats = [e["lat"] for e in entries]
             if ext_lons:
-                ax.scatter(ext_lons, ext_lats, color="#00f5d4", s=45, alpha=0.85, zorder=6)
+                ax.scatter(ext_lons, ext_lats, color="#00f5d4", s=36, alpha=0.85, zorder=6)
 
             # Draw centroid labels (C1..C389)
-            stroke = [patheffects.withStroke(linewidth=2.0, foreground="#0c0c0c")]
+            stroke = [patheffects.withStroke(linewidth=1.5, foreground="#0c0c0c")]
             for idx, c in enumerate(centroids):
                 short_id = c.get("short_id", f"C{idx + 1}")
                 ax.text(
                     c["lon"], c["lat"],
                     short_id,
                     color="#ff66a3",
-                    fontsize=5.5,
+                    fontsize=4.5,
                     fontweight="bold",
                     ha="center", va="center",
                     zorder=7,
@@ -894,7 +1173,11 @@ def plot_contracted_preview(simplified_graph: dict, output_path: Path):
                 )
 
         ax.autoscale()
-        ax.set_aspect("equal", adjustable="datalim")
+        mid_lat = (
+            sum(c["lat"] for c in centroids) / len(centroids)
+            if centroids else 51.1
+        )
+        ax.set_aspect(1.0 / math.cos(math.radians(mid_lat)), adjustable="datalim")
 
         title_suffix = " [Z IDENTYFIKATORAMI / LABELED]" if labeled else " [PODGLĄD CZYSTY]"
         ax.set_title(
@@ -932,7 +1215,7 @@ def plot_contracted_preview(simplified_graph: dict, output_path: Path):
 
         target_path.parent.mkdir(parents=True, exist_ok=True)
         plt.tight_layout()
-        plt.savefig(target_path, dpi=300, facecolor=fig.get_facecolor(), edgecolor="none")
+        plt.savefig(target_path, dpi=400, facecolor=fig.get_facecolor(), edgecolor="none")
         plt.close(fig)
         print(f"[+] Preview saved successfully: {target_path}")
 
@@ -1021,7 +1304,7 @@ def main():
     )
 
     max_rank = ROAD_HIERARCHY_LEVELS[args.minor_level]["rank"]
-    nodes, ways, traffic_signals = load_network_from_pbf(input_file, max_rank=max_rank)
+    nodes, ways, traffic_signals, traffic_signal_directions = load_network_from_pbf(input_file, max_rank=max_rank)
 
     simplified = contract_network_planar_faces(
         nodes=nodes,
@@ -1033,6 +1316,7 @@ def main():
         max_entry_border_dist_m=args.max_entry_border_dist,
         filter_lcc=(not args.keep_all_components),
         traffic_signals=traffic_signals,
+        traffic_signal_directions=traffic_signal_directions,
     )
 
     print(f"[*] Saving contracted graph -> {output_file}...")

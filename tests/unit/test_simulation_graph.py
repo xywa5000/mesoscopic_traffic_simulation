@@ -313,3 +313,369 @@ def test_dual_carriageway_box_merges_into_single_intersection():
     assert sizes == [1, 4]
     big = next(c for c in clusters if len(c["member_node_ids"]) == 4)
     assert big["has_traffic_lights"] is True
+
+
+def test_signal_snaps_across_way_split_to_centroid_gateway():
+    # Skeleton road split at node 3 (degree-2 way endpoint) between signal node 2 and gateway node 4.
+    # Node 4 is degree 2 in skeleton_adj (1 -> 4 -> 5), but connected to centroid C1 via connector.
+    toy_data = {
+        "skeleton_nodes": {
+            "1": [17.00000, 51.00000],
+            "2": [17.00140, 51.00000],  # ~98m east of 1 (signal)
+            "3": [17.00155, 51.00000],  # ~10.5m east of 2 (OSM way split, deg 2)
+            "4": [17.00175, 51.00000],  # ~14m east of 3 (~24.5m from signal 2, gateway to C1)
+            "5": [17.00320, 51.00000],  # ~100m east of 4
+        },
+        "skeleton_ways": [
+            {
+                "id": 1001,
+                "name": "Główna",
+                "highway": "tertiary",
+                "rank": 5,
+                "is_bridge": False,
+                "oneway": "no",
+                "lanes": 1,
+                "maxspeed": "50",
+                "layer": 0,
+                "node_ids": [1, 2, 3],
+                "coords": [[17.00000, 51.00000], [17.00140, 51.00000], [17.00155, 51.00000]],
+            },
+            {
+                "id": 1002,
+                "name": "Główna",
+                "highway": "tertiary",
+                "rank": 5,
+                "is_bridge": False,
+                "oneway": "no",
+                "lanes": 1,
+                "maxspeed": "50",
+                "layer": 0,
+                "node_ids": [3, 4, 5],
+                "coords": [[17.00155, 51.00000], [17.00175, 51.00000], [17.00320, 51.00000]],
+            },
+        ],
+        "centroids": [
+            {"id": "centroid_1", "short_id": "C1", "lon": 17.00175, "lat": 51.00100}
+        ],
+        "external_entries": [],
+        "connectors": [
+            {"from": "centroid_1", "to": 4, "length_m": 111.0}
+        ],
+        "traffic_signals": [2],
+    }
+
+    graph = build_simulation_graph(
+        toy_data,
+        cluster_radius_m=35.0,
+        pocket_default_length_m=50.0,
+        signal_snap_radius_m=45.0,
+    )
+
+    sig_nodes = [n for n in graph["nodes"] if n["type"] == "signalized_intersection"]
+    assert len(sig_nodes) == 1
+    assert sig_nodes[0]["has_traffic_lights"] is True
+
+
+def test_wide_dual_carriageway_cycle_merges_via_graph():
+    # 4 corners of a ~50m x ~50m dual-carriageway intersection (diagonal ~71m > 63m spatial cap)
+    # plus a separate junction ~120m east.
+    toy_data = {
+        "skeleton_nodes": {
+            "1": [17.00000, 51.00000],
+            "2": [17.00072, 51.00000],   # ~50m east
+            "3": [17.00000, 51.00045],   # ~50m north
+            "4": [17.00072, 51.00045],   # ~71m diagonal from 1
+            "10": [17.00000, 50.99900],
+            "11": [17.00072, 51.00150],
+            "12": [17.00240, 51.00000],  # ~118m east of 2 (separate junction)
+            "13": [17.00240, 50.99900],
+        },
+        "skeleton_ways": [
+            {
+                "id": 1, "name": "Aleja", "highway": "secondary", "rank": 4,
+                "oneway": "yes", "layer": 0, "node_ids": [1, 2, 12],
+                "coords": [[17.00000, 51.00000], [17.00072, 51.00000], [17.00240, 51.00000]],
+            },
+            {
+                "id": 2, "name": "Aleja", "highway": "secondary", "rank": 4,
+                "oneway": "yes", "layer": 0, "node_ids": [4, 3],
+                "coords": [[17.00072, 51.00045], [17.00000, 51.00045]],
+            },
+            {
+                "id": 3, "name": "Poprzeczna", "highway": "tertiary", "rank": 5,
+                "oneway": "yes", "layer": 0, "node_ids": [10, 1, 3],
+                "coords": [[17.00000, 50.99900], [17.00000, 51.00000], [17.00000, 51.00045]],
+            },
+            {
+                "id": 4, "name": "Poprzeczna", "highway": "tertiary", "rank": 5,
+                "oneway": "yes", "layer": 0, "node_ids": [11, 4, 2],
+                "coords": [[17.00072, 51.00150], [17.00072, 51.00045], [17.00072, 51.00000]],
+            },
+            {
+                "id": 5, "name": "Boczna", "highway": "tertiary", "rank": 5,
+                "oneway": "no", "layer": 0, "node_ids": [12, 13],
+                "coords": [[17.00240, 51.00000], [17.00240, 50.99900]],
+            },
+        ],
+        "centroids": [],
+        "external_entries": [],
+        "connectors": [],
+        "traffic_signals": [1],
+    }
+
+    graph = build_simulation_graph(toy_data, cluster_radius_m=35.0, pocket_default_length_m=50.0)
+    sig_nodes = [n for n in graph["nodes"] if n["type"] == "signalized_intersection"]
+    assert len(sig_nodes) == 1
+    assert sig_nodes[0]["has_traffic_lights"] is True
+
+
+def test_approach_gateway_with_signal_merges_into_arterial_junction():
+    # Models Śniadeckich/Kochanowskiego pattern:
+    # A centroid gateway (node 2, straight-road deg=2) sits ~40m upstream of a real
+    # arterial junction (node 3, deg=4) and carries the stop-line traffic signal.
+    toy_data = {
+        "skeleton_nodes": {
+            "1": [17.00000, 51.00150],
+            "2": [17.00000, 51.00036],   # ~40m north of 3 (gateway + stop-line signal)
+            "3": [17.00000, 51.00000],   # real 4-way arterial junction
+            "4": [17.00000, 50.99850],
+            "5": [16.99850, 51.00000],
+            "6": [17.00150, 51.00000],
+        },
+        "skeleton_ways": [
+            {
+                "id": 1, "name": "Aleja", "highway": "secondary", "rank": 4,
+                "oneway": "yes", "layer": 0, "node_ids": [1, 2, 3, 4],
+                "coords": [
+                    [17.00000, 51.00150], [17.00000, 51.00036],
+                    [17.00000, 51.00000], [17.00000, 50.99850],
+                ],
+            },
+            {
+                "id": 2, "name": "Poprzeczna", "highway": "tertiary", "rank": 5,
+                "oneway": "no", "layer": 0, "node_ids": [5, 3, 6],
+                "coords": [[16.99850, 51.00000], [17.00000, 51.00000], [17.00150, 51.00000]],
+            },
+        ],
+        "centroids": [
+            {"id": "centroid_1", "short_id": "C1", "lon": 16.99900, "lat": 51.00080}
+        ],
+        "external_entries": [],
+        "connectors": [
+            {"from": "centroid_1", "to": 2, "length_m": 100.0}
+        ],
+        "traffic_signals": [2],
+    }
+
+    graph = build_simulation_graph(toy_data, cluster_radius_m=35.0, pocket_default_length_m=50.0)
+    sig_nodes = [n for n in graph["nodes"] if n["type"] == "signalized_intersection"]
+    assert len(sig_nodes) == 1
+    assert sig_nodes[0]["has_traffic_lights"] is True
+    # Gateway node 2 must be merged into arterial junction 3 (5 INT_* + 1 CENTROID = 6 nodes)
+    int_nodes = [n for n in graph["nodes"] if n["id"].startswith("INT_")]
+    assert len(int_nodes) == 5
+
+
+def test_flared_y_fork_dual_carriageway_merges_into_single_intersection():
+    # Models Kołłątaja/Kościuszki pattern:
+    # Two-way side street splits at node 3 into two ~43m one-way flare legs meeting
+    # opposite one-way carriageways of "Aleja" (~38m apart, > 35m spatial radius).
+    toy_data = {
+        "skeleton_nodes": {
+            "10": [17.00000, 50.99850],
+            "1": [17.00000, 51.00000],   # NB carriageway x side street
+            "11": [17.00000, 51.00150],
+            "20": [17.00054, 51.00150],
+            "2": [17.00054, 51.00000],   # ~38m east of 1 (SB carriageway x side street)
+            "21": [17.00054, 50.99850],
+            "3": [17.00027, 50.99965],   # ~43m south of both 1 and 2 (flare split)
+            "30": [17.00027, 50.99850],
+        },
+        "skeleton_ways": [
+            {
+                "id": 1, "name": "Aleja", "highway": "tertiary", "rank": 5,
+                "oneway": "yes", "layer": 0, "node_ids": [10, 1, 11],
+                "coords": [[17.00000, 50.99850], [17.00000, 51.00000], [17.00000, 51.00150]],
+            },
+            {
+                "id": 2, "name": "Aleja", "highway": "tertiary", "rank": 5,
+                "oneway": "yes", "layer": 0, "node_ids": [20, 2, 21],
+                "coords": [[17.00054, 51.00150], [17.00054, 51.00000], [17.00054, 50.99850]],
+            },
+            {
+                "id": 3, "name": "Boczna", "highway": "tertiary", "rank": 5,
+                "oneway": "no", "layer": 0, "node_ids": [30, 3],
+                "coords": [[17.00027, 50.99850], [17.00027, 50.99965]],
+            },
+            {
+                "id": 4, "name": "Boczna", "highway": "tertiary", "rank": 5,
+                "oneway": "yes", "layer": 0, "node_ids": [3, 1],
+                "coords": [[17.00027, 50.99965], [17.00000, 51.00000]],
+            },
+            {
+                "id": 5, "name": "Boczna", "highway": "tertiary", "rank": 5,
+                "oneway": "yes", "layer": 0, "node_ids": [2, 3],
+                "coords": [[17.00054, 51.00000], [17.00027, 50.99965]],
+            },
+        ],
+        "centroids": [],
+        "external_entries": [],
+        "connectors": [],
+        "traffic_signals": [1, 2],
+    }
+
+    graph = build_simulation_graph(toy_data, cluster_radius_m=35.0, pocket_default_length_m=50.0)
+    sig_nodes = [n for n in graph["nodes"] if n["type"] == "signalized_intersection"]
+    assert len(sig_nodes) == 1
+
+
+def test_large_roundabout_merges_and_detects_approach_signal():
+    # Large roundabout (~125m diameter > old 95m cap) with 4 segments (~95m each)
+    # and a traffic signal on the west approach 25m before entering the roundabout.
+    toy_data = {
+        "skeleton_nodes": {
+            "1": [17.00000, 51.00056],   # North (~62m from center)
+            "2": [17.00090, 51.00000],   # East (~63m from center)
+            "3": [17.00000, 50.99944],   # South (~62m from center)
+            "4": [16.99910, 51.00000],   # West (~63m from center)
+            "10": [17.00000, 51.00180],
+            "20": [17.00250, 51.00000],
+            "30": [17.00000, 50.99820],
+            "40": [16.99750, 51.00000],
+            "41": [16.99875, 51.00000],  # Signal ~25m west of entry node 4
+        },
+        "skeleton_ways": [
+            {
+                "id": 1, "name": "Rondo", "highway": "primary", "rank": 3,
+                "oneway": "yes", "junction": "roundabout", "layer": 0,
+                "node_ids": [1, 2, 3, 4, 1],
+                "coords": [
+                    [17.00000, 51.00056], [17.00090, 51.00000],
+                    [17.00000, 50.99944], [16.99910, 51.00000], [17.00000, 51.00056],
+                ],
+            },
+            {
+                "id": 2, "name": "Wlot N", "highway": "primary", "rank": 3,
+                "oneway": "no", "layer": 0, "node_ids": [10, 1],
+                "coords": [[17.00000, 51.00180], [17.00000, 51.00056]],
+            },
+            {
+                "id": 3, "name": "Wlot E", "highway": "primary", "rank": 3,
+                "oneway": "no", "layer": 0, "node_ids": [2, 20],
+                "coords": [[17.00090, 51.00000], [17.00250, 51.00000]],
+            },
+            {
+                "id": 4, "name": "Wlot S", "highway": "primary", "rank": 3,
+                "oneway": "no", "layer": 0, "node_ids": [3, 30],
+                "coords": [[17.00000, 50.99944], [17.00000, 50.99820]],
+            },
+            {
+                "id": 5, "name": "Wlot W", "highway": "primary", "rank": 3,
+                "oneway": "yes", "layer": 0, "node_ids": [40, 41, 4],
+                "coords": [[16.99750, 51.00000], [16.99875, 51.00000], [16.99910, 51.00000]],
+            },
+        ],
+        "centroids": [],
+        "external_entries": [],
+        "connectors": [],
+        "traffic_signals": [41],
+    }
+
+    graph = build_simulation_graph(toy_data, cluster_radius_m=35.0, pocket_default_length_m=50.0)
+    sig_nodes = [n for n in graph["nodes"] if n["type"] == "signalized_intersection"]
+    assert len(sig_nodes) == 1
+    assert sig_nodes[0]["has_traffic_lights"] is True
+
+
+def test_extract_face_gateways_preserves_distinct_streets_and_oneway():
+    from scripts.data_prep.contract_network import extract_face_gateways
+
+    nodes = {
+        1: (17.00000, 51.00000),  # skeleton node: Ulica A (one-way entry into block)
+        2: (17.00043, 51.00000),  # ~30m east: Ulica B (two-way, different street -> must stay separate!)
+        3: (17.00200, 51.00000),  # ~140m east: Ulica C leg 1
+        4: (17.00220, 51.00000),  # ~14m east of 3: Ulica C leg 2 (same street name -> merges!)
+        10: (17.00000, 51.00050),
+        11: (17.00043, 51.00050),
+        12: (17.00210, 51.00050),
+    }
+    minor_ways = [
+        {"name": "Ulica A", "oneway": "yes", "node_ids": [1, 10]},   # only enters block
+        {"name": "Ulica B", "oneway": "no", "node_ids": [2, 11]},    # bidirectional
+        {"name": "Ulica C", "oneway": "yes", "node_ids": [3, 12]},   # entry leg
+        {"name": "Ulica C", "oneway": "yes", "node_ids": [12, 4]},   # exit leg
+    ]
+
+    gws = extract_face_gateways(
+        f_ways=minor_ways,
+        allowed_skeleton_nids={1, 2, 3, 4},
+        nodes_dict=nodes,
+        cluster_radius_m=45.0,
+    )
+    by_nid = {g["node_id"]: g for g in gws}
+    # Ulica A and Ulica B (30m apart) must both remain distinct; Ulica C's two legs merge into 1
+    assert len(by_nid) == 3
+    assert 1 in by_nid and 2 in by_nid
+    assert by_nid[1] == {"node_id": 1, "can_enter_block": True, "can_exit_block": False}
+    assert by_nid[2] == {"node_id": 2, "can_enter_block": True, "can_exit_block": True}
+    c_nid = 3 if 3 in by_nid else 4
+    assert by_nid[c_nid]["can_enter_block"] is True
+    assert by_nid[c_nid]["can_exit_block"] is True
+
+
+def test_split_minor_ways_at_skeleton():
+    from scripts.data_prep.contract_network import split_minor_ways_at_skeleton
+
+    ways = [{
+        "id": 1,
+        "name": "Przelotowa",
+        "oneway": "no",
+        "node_ids": [10, 20, 30, 40],
+        "coords": [[17.0, 51.0], [17.001, 51.0], [17.002, 51.0], [17.003, 51.0]],
+    }]
+    split = split_minor_ways_at_skeleton(ways, skeleton_node_ids={20, 30})
+    assert [w["node_ids"] for w in split] == [[10, 20], [20, 30], [30, 40]]
+
+
+def test_connector_deduplication_and_external_entry_exclusion():
+    # Two gateways (2 and 3, 10m apart -> merge into one INT_*) connect centroid C1
+    # one-way into the block (can_enter_block=True, can_exit_block=False),
+    # while node 1 is an external_entry that must reject any connector.
+    toy_data = {
+        "skeleton_nodes": {
+            "1": [17.00000, 51.00000],
+            "2": [17.00140, 51.00000],
+            "3": [17.00154, 51.00000],  # ~10m east of 2
+            "4": [17.00300, 51.00000],
+        },
+        "skeleton_ways": [
+            {
+                "id": 1, "name": "Arteria", "highway": "secondary", "rank": 4,
+                "oneway": "no", "layer": 0, "node_ids": [1, 2, 3, 4],
+                "coords": [
+                    [17.00000, 51.00000], [17.00140, 51.00000],
+                    [17.00154, 51.00000], [17.00300, 51.00000],
+                ],
+            }
+        ],
+        "centroids": [
+            {"id": "centroid_1", "short_id": "C1", "lon": 17.00147, "lat": 51.00100}
+        ],
+        "external_entries": [
+            {"id": "ext_1", "short_id": "E1", "node_id": 1, "node_ids": [1], "lon": 17.0, "lat": 51.0}
+        ],
+        "connectors": [
+            {"from": "centroid_1", "to": 1, "can_enter_block": True, "can_exit_block": True},
+            {"from": "centroid_1", "to": 2, "can_enter_block": True, "can_exit_block": False},
+            {"from": "centroid_1", "to": 3, "can_enter_block": True, "can_exit_block": False},
+        ],
+        "traffic_signals": [],
+    }
+
+    graph = build_simulation_graph(toy_data, cluster_radius_m=35.0, pocket_default_length_m=50.0)
+    conn_edges = [e for e in graph["edges"] if e["highway"] == "connector"]
+    # Only 1 directed connector (into CENTROID_C1) should exist; external_entry 1 rejected;
+    # 2 merged gateways give lanes_count == 2 without parallel duplicate edges.
+    assert len(conn_edges) == 1
+    assert conn_edges[0]["to_node"] == "CENTROID_C1"
+    assert conn_edges[0]["part_a"]["lanes_count"] == 2
