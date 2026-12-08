@@ -567,7 +567,7 @@ def contract_network_planar_faces(
 
     valid_faces = []
     for f in faces:
-        if 0.0000001 < f.area < 0.05:  # ~1000 m2 up to ~50 km2
+        if 0.0000005 < f.area < 0.05:  # ~5000 m2 up to ~50 km2 (excludes tiny median slivers)
             valid_faces.append(f)
     print(f"[+] Retained {len(valid_faces):,} realistic urban block faces.")
 
@@ -873,6 +873,9 @@ def contract_network_planar_faces(
                     for c in [w["coords"]]
                     for k in range(len(c) - 1)
                 )
+                interior_nodes = comp - skeleton_node_ids
+                if not interior_nodes and total_len < 60.0:
+                    continue  # Skip short median-crossing slivers between skeleton carriageways
 
                 contracted_centroids.append({
                     "id": p_cid,
@@ -1059,7 +1062,7 @@ def plot_contracted_preview(simplified_graph: dict, output_path: Path):
 
     for labeled, target_path in [(False, output_path), (True, labeled_path)]:
         print(f"[*] Rendering {'LABELED' if labeled else 'CLEAN'} preview -> {target_path}...")
-        fig, ax = plt.subplots(figsize=(18, 18), facecolor="#0c0c0c")
+        fig, ax = plt.subplots(figsize=(24, 24), facecolor="#0c0c0c")
         ax.set_facecolor("#0c0c0c")
 
         # 1. Skeleton ways (Arterial network)
@@ -1067,7 +1070,7 @@ def plot_contracted_preview(simplified_graph: dict, output_path: Path):
         lc_skeleton = LineCollection(
             skeleton_lines,
             colors="#2f70e0",
-            linewidths=1.05,
+            linewidths=0.75,
             alpha=0.8,
             zorder=2,
         )
@@ -1078,9 +1081,9 @@ def plot_contracted_preview(simplified_graph: dict, output_path: Path):
         lc_connectors = LineCollection(
             connector_lines,
             colors="#e0a000",
-            linewidths=0.75,
+            linewidths=0.5,
             linestyles="--",
-            alpha=0.68,
+            alpha=0.65,
             zorder=3,
         )
         ax.add_collection(lc_connectors)
@@ -1093,7 +1096,7 @@ def plot_contracted_preview(simplified_graph: dict, output_path: Path):
                 gw_lons,
                 gw_lats,
                 color="#ffbe0b",
-                s=9,
+                s=5,
                 alpha=0.8,
                 zorder=4,
                 edgecolors="none",
@@ -1107,11 +1110,11 @@ def plot_contracted_preview(simplified_graph: dict, output_path: Path):
                 c_lons,
                 c_lats,
                 color="#ff006e",
-                s=24,
+                s=14,
                 alpha=0.95,
                 zorder=5,
                 edgecolors="white",
-                linewidths=0.5,
+                linewidths=0.4,
             )
 
             ext_lons = [e["lon"] for e in entries]
@@ -1121,32 +1124,32 @@ def plot_contracted_preview(simplified_graph: dict, output_path: Path):
                     ext_lons,
                     ext_lats,
                     color="#00f5d4",
-                    s=65,
+                    s=45,
                     alpha=1.0,
                     zorder=6,
                     edgecolors="white",
-                    linewidths=1.2,
+                    linewidths=1.0,
                 )
         else:
             # Labeled version: small markers + text labels
             c_lons = [c["lon"] for c in centroids]
             c_lats = [c["lat"] for c in centroids]
-            ax.scatter(c_lons, c_lats, color="#ff006e", s=18, alpha=0.75, zorder=5)
+            ax.scatter(c_lons, c_lats, color="#ff006e", s=10, alpha=0.75, zorder=5)
 
             ext_lons = [e["lon"] for e in entries]
             ext_lats = [e["lat"] for e in entries]
             if ext_lons:
-                ax.scatter(ext_lons, ext_lats, color="#00f5d4", s=45, alpha=0.85, zorder=6)
+                ax.scatter(ext_lons, ext_lats, color="#00f5d4", s=36, alpha=0.85, zorder=6)
 
             # Draw centroid labels (C1..C389)
-            stroke = [patheffects.withStroke(linewidth=2.0, foreground="#0c0c0c")]
+            stroke = [patheffects.withStroke(linewidth=1.5, foreground="#0c0c0c")]
             for idx, c in enumerate(centroids):
                 short_id = c.get("short_id", f"C{idx + 1}")
                 ax.text(
                     c["lon"], c["lat"],
                     short_id,
                     color="#ff66a3",
-                    fontsize=5.5,
+                    fontsize=4.5,
                     fontweight="bold",
                     ha="center", va="center",
                     zorder=7,
@@ -1170,7 +1173,11 @@ def plot_contracted_preview(simplified_graph: dict, output_path: Path):
                 )
 
         ax.autoscale()
-        ax.set_aspect("equal", adjustable="datalim")
+        mid_lat = (
+            sum(c["lat"] for c in centroids) / len(centroids)
+            if centroids else 51.1
+        )
+        ax.set_aspect(1.0 / math.cos(math.radians(mid_lat)), adjustable="datalim")
 
         title_suffix = " [Z IDENTYFIKATORAMI / LABELED]" if labeled else " [PODGLĄD CZYSTY]"
         ax.set_title(
@@ -1208,7 +1215,7 @@ def plot_contracted_preview(simplified_graph: dict, output_path: Path):
 
         target_path.parent.mkdir(parents=True, exist_ok=True)
         plt.tight_layout()
-        plt.savefig(target_path, dpi=300, facecolor=fig.get_facecolor(), edgecolor="none")
+        plt.savefig(target_path, dpi=400, facecolor=fig.get_facecolor(), edgecolor="none")
         plt.close(fig)
         print(f"[+] Preview saved successfully: {target_path}")
 

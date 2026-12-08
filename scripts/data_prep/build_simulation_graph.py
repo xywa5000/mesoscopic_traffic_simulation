@@ -1813,27 +1813,52 @@ def build_simulation_graph(
     return output_dict
 
 
-def plot_simulation_graph_preview(graph_data: dict, output_path: Path):
+DEFAULT_CENTER_BBOX = (16.995, 51.088, 17.095, 51.132)
+
+
+def plot_simulation_graph_preview(
+    graph_data: dict,
+    output_path: Path,
+    dpi: int = 400,
+    bbox: tuple = None,
+    export_svg: bool = False,
+):
     """
     Renders high-resolution visual preview of the finalized simulation graph:
     - Directed edges with hierarchy styling.
     - Highlighted Part B approach pockets near junctions.
     - Signalized vs non-signalized junctions.
     - Centroids and external entry gates.
+    Supports optional geographic bbox crop (min_lon, min_lat, max_lon, max_lat),
+    configurable DPI (default 400 -> 9600x9600 px), and optional vector SVG export.
     """
     import matplotlib
     if not os.environ.get("DISPLAY"):
         matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.collections import LineCollection
-    from matplotlib.lines import Line2D
 
-    print(f"[*] Rendering simulation network preview -> {output_path}...")
-    fig, ax = plt.subplots(figsize=(20, 20), facecolor="#0b0f19")
+    is_zoom = bbox is not None
+    print(f"[*] Rendering simulation network preview ({'zoom' if is_zoom else 'full'}, dpi={dpi}) -> {output_path}...")
+    fig, ax = plt.subplots(figsize=(24, 24), facecolor="#0b0f19")
     ax.set_facecolor("#0b0f19")
 
     nodes = graph_data["nodes"]
     edges = graph_data["edges"]
+
+    if bbox is not None:
+        min_lon, min_lat, max_lon, max_lat = bbox
+        margin_lon = 0.01 * (max_lon - min_lon)
+        margin_lat = 0.01 * (max_lat - min_lat)
+
+        def _in_box(lon: float, lat: float) -> bool:
+            return (
+                min_lon - margin_lon <= lon <= max_lon + margin_lon
+                and min_lat - margin_lat <= lat <= max_lat + margin_lat
+            )
+    else:
+        def _in_box(lon: float, lat: float) -> bool:
+            return True
 
     # 1. Plot Part A segments (Main arterial cruise paths)
     arterial_lines = []
@@ -1842,20 +1867,25 @@ def plot_simulation_graph_preview(graph_data: dict, output_path: Path):
 
     for e in edges:
         coords = e["coords"]
+        if bbox is not None and not any(_in_box(pt[0], pt[1]) for pt in coords):
+            continue
         if e.get("highway") == "connector":
             connector_lines.append(coords)
         else:
             arterial_lines.append(coords)
-            # Take last 2-3 points for approach Part B highlight
             if len(coords) >= 2:
                 pocket_lines.append([coords[-2], coords[-1]])
+
+    conn_lw = 0.85 if is_zoom else 0.45
+    art_lw = 1.35 if is_zoom else 0.75
+    pocket_lw = 2.2 if is_zoom else 1.35
 
     # Draw connectors (dashed muted teal)
     if connector_lines:
         lc_conn = LineCollection(
             connector_lines,
             colors="#14b8a6",
-            linewidths=0.75,
+            linewidths=conn_lw,
             linestyles="dashed",
             alpha=0.55,
             zorder=2,
@@ -1868,8 +1898,8 @@ def plot_simulation_graph_preview(graph_data: dict, output_path: Path):
         lc_art = LineCollection(
             arterial_lines,
             colors="#38bdf8",
-            linewidths=1.2,
-            alpha=0.75,
+            linewidths=art_lw,
+            alpha=0.78,
             zorder=3,
             label="Krawędzie główne (Part A)",
         )
@@ -1880,7 +1910,7 @@ def plot_simulation_graph_preview(graph_data: dict, output_path: Path):
         lc_pockets = LineCollection(
             pocket_lines,
             colors="#fbbf24",
-            linewidths=2.2,
+            linewidths=pocket_lw,
             alpha=0.9,
             zorder=4,
             label="Wloty / Kieszenie skrętowe (Part B)",
@@ -1896,6 +1926,8 @@ def plot_simulation_graph_preview(graph_data: dict, output_path: Path):
 
     for n in nodes:
         lon, lat = n["coords"][0], n["coords"][1]
+        if not _in_box(lon, lat):
+            continue
         ntype = n["type"]
 
         if ntype == "centroid":
@@ -1914,47 +1946,68 @@ def plot_simulation_graph_preview(graph_data: dict, output_path: Path):
             priority_x.append(lon)
             priority_y.append(lat)
 
+    s_prio = 12 if is_zoom else 4
+    s_merge = 20 if is_zoom else 10
+    s_sig = 26 if is_zoom else 12
+    s_cent = 22 if is_zoom else 9
+    s_entry = 42 if is_zoom else 26
+    edge_lw = 0.55 if is_zoom else 0.35
+
     # Scatter points
     if priority_x:
-        ax.scatter(priority_x, priority_y, c="#38bdf8", s=14, alpha=0.75, zorder=5, label="Skrzyżowania ustąp pierwszeństwa (miejskie)")
+        ax.scatter(priority_x, priority_y, c="#38bdf8", s=s_prio, alpha=0.78, zorder=5, label="Skrzyżowania ustąp pierwszeństwa (miejskie)")
     if merge_x:
-        ax.scatter(merge_x, merge_y, c="#f59e0b", marker="D", edgecolors="#ffffff", linewidths=0.6, s=24, zorder=6, label="Węzły autostradowe / łącznice (merge/diverge)")
+        ax.scatter(merge_x, merge_y, c="#f59e0b", marker="D", edgecolors="#ffffff", linewidths=edge_lw, s=s_merge, zorder=6, label="Węzły autostradowe / łącznice (merge/diverge)")
     if signals_x:
-        ax.scatter(signals_x, signals_y, c="#ef4444", edgecolors="#ffffff", linewidths=0.6, s=32, zorder=7, label="Skrzyżowania z sygnalizacją świetlną")
+        ax.scatter(signals_x, signals_y, c="#ef4444", edgecolors="#ffffff", linewidths=edge_lw, s=s_sig, zorder=7, label="Skrzyżowania z sygnalizacją świetlną")
     if centroids_x:
-        ax.scatter(centroids_x, centroids_y, c="#22c55e", marker="D", s=18, alpha=0.8, zorder=8, label="Centroidy kwartałów osiedlowych (C)")
+        ax.scatter(centroids_x, centroids_y, c="#22c55e", marker="D", s=s_cent, alpha=0.85, zorder=8, label="Centroidy kwartałów osiedlowych (C)")
     if entries_x:
-        ax.scatter(entries_x, entries_y, c="#c084fc", marker="s", edgecolors="#ffffff", linewidths=0.8, s=48, zorder=9, label="Wjazdy zewnętrzne aglomeracji (E)")
+        ax.scatter(entries_x, entries_y, c="#c084fc", marker="s", edgecolors="#ffffff", linewidths=0.7, s=s_entry, zorder=9, label="Wjazdy zewnętrzne aglomeracji (E)")
 
     # Title & Legend
     meta = graph_data.get("metadata", {})
+    scope_label = "CENTRUM / ŚRÓDMIEŚCIE" if is_zoom else "CAŁA SIEĆ"
     title_text = (
-        f"WROCŁAW — GRAF SYMULACYJNY DLA SILNIKA MEZOSKOPOWEGO (C++)\n"
+        f"WROCŁAW ({scope_label}) — GRAF SYMULACYJNY DLA SILNIKA MEZOSKOPOWEGO (C++)\n"
         f"Węzły: {meta.get('total_nodes', 0):,} (Sygnalizowane: {meta.get('signalized_intersections', 0):,}, "
         f"Ustąp pierwszeństwa: {meta.get('priority_intersections', 0):,}, "
         f"Węzły autostradowe: {meta.get('motorway_junctions_merge_diverge', 0):,}, "
         f"Centroidy: {meta.get('total_centroids', 0):,}, Wjazdy: {meta.get('total_external_entries', 0):,}) | "
-        f"Krawędzie: {meta.get('total_edges', 0):,} (Z wlotami Część B: 50 m)"
+        f"Krawędzie: {meta.get('total_edges', 0):,} (Z wlotami Część B: {meta.get('default_pocket_length_m', 50.0):.0f} m)"
     )
-    ax.set_title(title_text, color="#f1f5f9", fontsize=13, pad=18, fontweight="bold")
-    ax.set_aspect("equal", adjustable="datalim")
+    ax.set_title(title_text, color="#f1f5f9", fontsize=14, pad=18, fontweight="bold")
+
+    if bbox is not None:
+        ax.set_xlim(bbox[0], bbox[2])
+        ax.set_ylim(bbox[1], bbox[3])
+        mid_lat = 0.5 * (bbox[1] + bbox[3])
+    else:
+        ax.autoscale()
+        mid_lat = 51.1098
+
+    ax.set_aspect(1.0 / math.cos(math.radians(mid_lat)), adjustable="datalim")
     ax.grid(True, color="#1e293b", linestyle=":", linewidth=0.5, alpha=0.6)
-    ax.tick_params(colors="#94a3b8", labelsize=8)
+    ax.tick_params(colors="#94a3b8", labelsize=9)
 
     legend = ax.legend(
         loc="lower left",
         facecolor="#0f172a",
         edgecolor="#334155",
         labelcolor="#f8fafc",
-        fontsize=9,
-        framealpha=0.9,
+        fontsize=10,
+        framealpha=0.92,
     )
     legend.get_frame().set_linewidth(1.0)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     plt.tight_layout()
-    plt.savefig(output_path, dpi=200, facecolor=fig.get_facecolor())
-    plt.close()
+    plt.savefig(output_path, dpi=dpi, facecolor=fig.get_facecolor())
+    if export_svg:
+        svg_path = output_path.with_suffix(".svg")
+        plt.savefig(svg_path, format="svg", facecolor=fig.get_facecolor())
+        print(f"[+] Vector SVG saved: {svg_path} ({svg_path.stat().st_size / (1024 * 1024):.2f} MB)")
+    plt.close(fig)
     print(f"[+] Preview successfully saved: {output_path} ({output_path.stat().st_size / (1024 * 1024):.2f} MB)")
 
 
@@ -2001,35 +2054,95 @@ def main():
     parser.add_argument(
         "--plot-preview",
         action="store_true",
-        help="Generate high-resolution visualization preview PNG.",
+        help="Generate high-resolution visualization preview PNG (full + city center zoom).",
+    )
+    parser.add_argument(
+        "--preview-dpi",
+        type=int,
+        default=400,
+        help="Resolution DPI for preview PNGs (default: 400 -> 9600x9600 px).",
+    )
+    parser.add_argument(
+        "--preview-bbox",
+        type=str,
+        default=None,
+        help="Optional geographic zoom bbox: min_lon,min_lat,max_lon,max_lat (e.g. 16.995,51.088,17.095,51.132).",
+    )
+    parser.add_argument(
+        "--preview-svg",
+        action="store_true",
+        help="Also export a scalable vector SVG preview alongside the PNG.",
+    )
+    parser.add_argument(
+        "--plot-only",
+        action="store_true",
+        help="Skip rebuilding the graph and render previews directly from existing --output JSON.",
     )
 
     args = parser.parse_args()
 
-    if not args.input.exists():
-        print(f"[!] Error: Input file not found: {args.input}")
-        print("    Please run contract_network.py first to generate the contracted network.")
-        sys.exit(1)
+    parsed_bbox = None
+    if args.preview_bbox:
+        parts = [float(x.strip()) for x in args.preview_bbox.split(",")]
+        if len(parts) != 4:
+            parser.error("--preview-bbox must have 4 comma-separated floats: min_lon,min_lat,max_lon,max_lat")
+        parsed_bbox = tuple(parts)
 
-    print(f"[*] Reading contracted network from: {args.input}...")
-    with open(args.input, "r", encoding="utf-8") as f:
-        contracted_data = json.load(f)
+    if args.plot_only:
+        if not args.output.exists():
+            print(f"[!] Error: Output simulation JSON not found for --plot-only: {args.output}")
+            sys.exit(1)
+        print(f"[*] Reading existing simulation network from: {args.output}...")
+        with open(args.output, "r", encoding="utf-8") as f:
+            sim_graph = json.load(f)
+    else:
+        if not args.input.exists():
+            print(f"[!] Error: Input file not found: {args.input}")
+            print("    Please run contract_network.py first to generate the contracted network.")
+            sys.exit(1)
 
-    sim_graph = build_simulation_graph(
-        contracted_data=contracted_data,
-        cluster_radius_m=args.cluster_radius,
-        pocket_default_length_m=args.pocket_length,
-        signal_snap_radius_m=args.signal_snap_radius,
-    )
+        print(f"[*] Reading contracted network from: {args.input}...")
+        with open(args.input, "r", encoding="utf-8") as f:
+            contracted_data = json.load(f)
 
-    print(f"[*] Saving simulation network graph -> {args.output}...")
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    with open(args.output, "w", encoding="utf-8") as f:
-        json.dump(sim_graph, f, indent=2)
-    print(f"[+] Simulation graph saved ({args.output.stat().st_size / (1024 * 1024):.2f} MB)")
+        sim_graph = build_simulation_graph(
+            contracted_data=contracted_data,
+            cluster_radius_m=args.cluster_radius,
+            pocket_default_length_m=args.pocket_length,
+            signal_snap_radius_m=args.signal_snap_radius,
+        )
 
-    if args.plot_preview:
-        plot_simulation_graph_preview(sim_graph, args.preview)
+        print(f"[*] Saving simulation network graph -> {args.output}...")
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        with open(args.output, "w", encoding="utf-8") as f:
+            json.dump(sim_graph, f, indent=2)
+        print(f"[+] Simulation graph saved ({args.output.stat().st_size / (1024 * 1024):.2f} MB)")
+
+    if args.plot_preview or args.plot_only:
+        if parsed_bbox is not None:
+            plot_simulation_graph_preview(
+                sim_graph,
+                args.preview,
+                dpi=args.preview_dpi,
+                bbox=parsed_bbox,
+                export_svg=args.preview_svg,
+            )
+        else:
+            plot_simulation_graph_preview(
+                sim_graph,
+                args.preview,
+                dpi=args.preview_dpi,
+                bbox=None,
+                export_svg=args.preview_svg,
+            )
+            center_preview = args.preview.with_name(args.preview.stem + "_center.png")
+            plot_simulation_graph_preview(
+                sim_graph,
+                center_preview,
+                dpi=args.preview_dpi,
+                bbox=DEFAULT_CENTER_BBOX,
+                export_svg=args.preview_svg,
+            )
 
     print("\n[OK] Simulation network generation finished successfully.")
 
