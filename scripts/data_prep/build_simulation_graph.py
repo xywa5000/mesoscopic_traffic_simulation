@@ -23,6 +23,7 @@ import os
 import sys
 import math
 import json
+import heapq
 import argparse
 from pathlib import Path
 from collections import defaultdict
@@ -141,6 +142,351 @@ def generate_default_lane_turns(lanes_count: int) -> list:
         return turns
 
 
+def _try_merge_groups(
+    a,
+    b,
+    find_fn,
+    parent: dict,
+    members: dict,
+    centroids: dict,
+    nodes_coords: dict,
+    max_diameter_m: float,
+    max_centroid_dist_m: float = None,
+) -> bool:
+    """Attempts to merge the clusters of nodes a and b if diameter and centroid bounds hold."""
+    ra = find_fn(a)
+    rb = find_fn(b)
+    if ra == rb:
+        return False
+
+    if max_centroid_dist_m is not None:
+        ca = centroids[ra]
+        cb = centroids[rb]
+        if haversine_distance(ca[0], ca[1], cb[0], cb[1]) > max_centroid_dist_m:
+            return False
+
+    ma = members[ra]
+    mb = members[rb]
+    for na in ma:
+        la, lta = nodes_coords[na]
+        for nb in mb:
+            lb, ltb = nodes_coords[nb]
+            if haversine_distance(la, lta, lb, ltb) > max_diameter_m:
+                return False
+
+    if len(ma) < len(mb):
+        ra, rb = rb, ra
+        ma, mb = mb, ma
+
+    parent[rb] = ra
+    ma.extend(mb)
+    del members[rb]
+    del centroids[rb]
+    centroids[ra] = (
+        sum(nodes_coords[n][0] for n in ma) / len(ma),
+        sum(nodes_coords[n][1] for n in ma) / len(ma),
+    )
+    return True
+
+
+def extract_graph_junction_merge_edges(
+    skeleton_ways: list,
+    junction_candidate_nids: set,
+    nodes_coords: dict,
+    node_layers: dict,
+    traffic_signal_nids: set,
+    arterial_junction_nids: set = None,
+    gateway_nids: set = None,
+    layer_change_nids: set = None,
+) -> list:
+    """
+    Identifies internal junction edges between candidate intersection nodes by traversing
+    the skeleton graph across degree-2 pass-through nodes.
+    An edge (u, v) is marked for merging if it represents an internal component of a single
+    logical intersection (same layer, or short ground-level bridge-abutment edge <= 35m):
+    1. Roundabout / circular junction link (<= 90m),
+    2. Short link forming a micro-cycle (<= 4 edges, perimeter <= 220m, edge <= 60m)
+       such as divided-carriageway islands or slip-lane triangles,
+    3. Divided-carriageway median crossing (<= 50m) between two one-way carriageways
+       sharing the same street name, or a short *_link segment (<= 55m),
+    4. Very short signalized sibling link (<= 30m one-way or <= 25m two-way),
+    5. Straight-road centroid gateway within <= 55m of a real arterial junction,
+    6. Flared Y-fork (two legs <= 55m meeting opposite one-way carriageways of the
+       same street within <= 65m of each other).
+    Returns a list of (length_m, u, v, has_signal) tuples.
+    """
+    if not skeleton_ways or not junction_candidate_nids:
+        return []
+
+    seg_adj = defaultdict(list)
+    oneway_street_names = defaultdict(set)
+
+    for w in skeleton_ways:
+        nids = w.get("node_ids", [])
+        if len(nids) < 2:
+            continue
+        hw = w.get("highway", "")
+        name = w.get("name")
+        is_oneway, _ = _parse_oneway_flags(w)
+        is_roundabout = w.get("junction") in ("roundabout", "circular")
+        has_link = str(hw).endswith("_link")
+        layer = w.get("layer", 1 if w.get("is_bridge", False) else 0)
+        wid = w.get("id")
+
+        for i in range(len(nids) - 1):
+            a, b = nids[i], nids[i + 1]
+            if a not in nodes_coords or b not in nodes_coords:
+                continue
+            seg_len = haversine_distance(
+                nodes_coords[a][0], nodes_coords[a][1],
+                nodes_coords[b][0], nodes_coords[b][1],
+            )
+            seg_info = {
+                "len": seg_len,
+                "name": name,
+                "has_link": has_link,
+                "is_oneway": is_oneway,
+                "is_roundabout": is_roundabout,
+                "layer": layer,
+                "way_id": wid,
+                "seg_idx": i,
+            }
+            seg_adj[a].append((b, seg_info))
+            seg_adj[b].append((a, seg_info))
+
+            if is_oneway and name:
+                if a in junction_candidate_nids:
+                    oneway_street_names[a].add(name)
+                if b in junction_candidate_nids:
+                    oneway_street_names[b].add(name)
+
+    visited_segs = set()
+    j_edges = []
+    j_adj = defaultdict(list)
+    edge_counter = 0
+
+    for u in junction_candidate_nids:
+        for first_nbr, first_info in seg_adj.get(u, []):
+            seg_key = (
+                min((type(u).__name__, str(u)), (type(first_nbr).__name__, str(first_nbr))),
+                max((type(u).__name__, str(u)), (type(first_nbr).__name__, str(first_nbr))),
+                first_info["way_id"],
+                first_info["seg_idx"],
+            )
+            if seg_key in visited_segs:
+                continue
+            visited_segs.add(seg_key)
+
+            total_len = first_info["len"]
+            names = {first_info["name"]} if first_info["name"] else set()
+            has_link = first_info["has_link"]
+            is_roundabout = first_info["is_roundabout"]
+            all_oneway = first_info["is_oneway"]
+            min_layer = first_info["layer"]
+            has_signal = (u in traffic_signal_nids) or (first_nbr in traffic_signal_nids)
+
+            prev = u
+            curr = first_nbr
+            path_seen = {u, curr}
+
+            while curr not in junction_candidate_nids:
+                nbrs = seg_adj.get(curr, [])
+                if len(nbrs) != 2:
+                    break
+                next_pair = None
+                for cand_nbr, cand_info in nbrs:
+                    if cand_nbr != prev:
+                        next_pair = (cand_nbr, cand_info)
+                        break
+                if next_pair is None:
+                    break
+                nxt, nxt_info = next_pair
+                nxt_key = (
+                    min((type(curr).__name__, str(curr)), (type(nxt).__name__, str(nxt))),
+                    max((type(curr).__name__, str(curr)), (type(nxt).__name__, str(nxt))),
+                    nxt_info["way_id"],
+                    nxt_info["seg_idx"],
+                )
+                if nxt_key in visited_segs or nxt in path_seen:
+                    break
+                visited_segs.add(nxt_key)
+                path_seen.add(nxt)
+
+                total_len += nxt_info["len"]
+                if nxt_info["name"]:
+                    names.add(nxt_info["name"])
+                has_link = has_link or nxt_info["has_link"]
+                is_roundabout = is_roundabout or nxt_info["is_roundabout"]
+                all_oneway = all_oneway and nxt_info["is_oneway"]
+                min_layer = min(min_layer, nxt_info["layer"])
+                if nxt in traffic_signal_nids:
+                    has_signal = True
+
+                prev = curr
+                curr = nxt
+
+            v = curr
+            if v in junction_candidate_nids and u != v:
+                edge_counter += 1
+                edge_obj = {
+                    "id": edge_counter,
+                    "u": u,
+                    "v": v,
+                    "length_m": total_len,
+                    "names": names,
+                    "has_link": has_link,
+                    "is_roundabout": is_roundabout,
+                    "all_oneway": all_oneway,
+                    "min_layer": min_layer,
+                    "has_signal": has_signal,
+                }
+                j_edges.append(edge_obj)
+                is_ow_or_link = all_oneway or has_link
+                j_adj[u].append((v, edge_counter, total_len, is_ow_or_link))
+                j_adj[v].append((u, edge_counter, total_len, is_ow_or_link))
+
+    def _in_short_cycle(edge_obj: dict, max_edges: int = 4, max_perim_m: float = 220.0) -> bool:
+        e_id = edge_obj["id"]
+        u_start = edge_obj["u"]
+        v_target = edge_obj["v"]
+        e_len = edge_obj["length_m"]
+        e_ow_link = edge_obj["all_oneway"] or edge_obj["has_link"]
+        budget = max_perim_m - e_len
+        if budget <= 0.0:
+            return False
+
+        best = {(u_start, 0, e_ow_link): 0.0}
+        heap = [(0.0, 0, e_ow_link, u_start)]
+        while heap:
+            cur_d, hops, has_ow, cur = heapq.heappop(heap)
+            if cur_d > best.get((cur, hops, has_ow), float("inf")):
+                continue
+            if hops >= max_edges - 1:
+                continue
+            for nbr, nbr_eid, step_len, nbr_ow_link in j_adj[cur]:
+                if nbr_eid == e_id:
+                    continue
+                nd = cur_d + step_len
+                if nd > budget:
+                    continue
+                nhas_ow = has_ow or nbr_ow_link
+                if nbr == v_target:
+                    total_perim = nd + e_len
+                    if total_perim <= 180.0 or (nhas_ow and total_perim <= max_perim_m):
+                        return True
+                    continue
+                nhops = hops + 1
+                state = (nbr, nhops, nhas_ow)
+                if nd < best.get(state, float("inf")):
+                    best[state] = nd
+                    heapq.heappush(heap, (nd, nhops, nhas_ow, nbr))
+        return False
+
+    merge_edges = []
+    added_pairs = set()
+    best_gw_target = {}
+
+    def _add_merge(length_m: float, u_nid, v_nid, has_sig: bool):
+        key = (
+            min((type(u_nid).__name__, str(u_nid)), (type(v_nid).__name__, str(v_nid))),
+            max((type(u_nid).__name__, str(u_nid)), (type(v_nid).__name__, str(v_nid))),
+        )
+        if key not in added_pairs:
+            added_pairs.add(key)
+            merge_edges.append((length_m, u_nid, v_nid, has_sig))
+
+    for e in j_edges:
+        u, v = e["u"], e["v"]
+        lu, lv = node_layers.get(u, 0), node_layers.get(v, 0)
+        same_layer = (lu == lv)
+        abutment_bridge = (
+            (not same_layer)
+            and bool(layer_change_nids)
+            and (u in layer_change_nids or v in layer_change_nids)
+            and e["min_layer"] == min(lu, lv)
+            and e["length_m"] <= 35.0
+        )
+        if not same_layer and not abutment_bridge:
+            continue
+
+        length_m = e["length_m"]
+        should_merge = False
+
+        # Rule 1: Roundabout / circular segments merge regardless of outer roundabout diameter
+        if e["is_roundabout"] and length_m <= 150.0:
+            should_merge = True
+        # Rule 2: Short *_link ramp / slip-lane segments
+        elif e["has_link"] and length_m <= 50.0:
+            should_merge = True
+        # Rule 3: Divided-carriageway median crossing between opposing same-name one-way streets
+        elif length_m <= 50.0:
+            shared_ow = oneway_street_names[u] & oneway_street_names[v]
+            if shared_ow and (not e["names"] or not (e["names"] & shared_ow)):
+                should_merge = True
+
+        # Rule 4: Short micro-cycle (island / split carriageway)
+        if not should_merge and same_layer and length_m <= 60.0 and _in_short_cycle(e):
+            should_merge = True
+
+        # Rule 5: Short signalized sibling link (or ground-level abutment pair)
+        if not should_merge and e["has_signal"]:
+            if (e["all_oneway"] and length_m <= 30.0) or length_m <= 25.0:
+                should_merge = True
+
+        # Rule 8: Staggered opposite-side residential gateways sharing a traffic signal
+        if not should_merge and same_layer and e["has_signal"] and length_m <= 45.0 and arterial_junction_nids and gateway_nids:
+            u_is_gw = (u in gateway_nids) and (u not in arterial_junction_nids)
+            v_is_gw = (v in gateway_nids) and (v not in arterial_junction_nids)
+            if u_is_gw and v_is_gw:
+                should_merge = True
+
+        # Rule 6: Straight-road centroid gateway attaches ONLY to its single closest arterial junction (no chaining!)
+        if not should_merge and same_layer and length_m <= 55.0 and arterial_junction_nids and gateway_nids:
+            u_is_gw = (u in gateway_nids) and (u not in arterial_junction_nids)
+            v_is_gw = (v in gateway_nids) and (v not in arterial_junction_nids)
+            if u_is_gw and v in arterial_junction_nids:
+                prev_best = best_gw_target.get(u)
+                if prev_best is None or length_m < prev_best[0]:
+                    best_gw_target[u] = (length_m, u, v, e["has_signal"])
+            elif v_is_gw and u in arterial_junction_nids:
+                prev_best = best_gw_target.get(v)
+                if prev_best is None or length_m < prev_best[0]:
+                    best_gw_target[v] = (length_m, v, u, e["has_signal"])
+
+        if should_merge:
+            _add_merge(length_m, u, v, e["has_signal"])
+
+    for length_m, gw_nid, art_nid, has_sig in best_gw_target.values():
+        _add_merge(length_m, gw_nid, art_nid, has_sig)
+
+    # Rule 7: Flared Y-fork connecting two same-street one-way carriageways within <= 65m
+    edge_sig_lookup = {e["id"]: e["has_signal"] for e in j_edges}
+    for w, nbrs in j_adj.items():
+        lw = node_layers.get(w, 0)
+        short_nbrs = [
+            (nbr, eid, d)
+            for nbr, eid, d, _ in nbrs
+            if d <= 55.0 and node_layers.get(nbr, 0) == lw and oneway_street_names.get(nbr)
+        ]
+        if len(short_nbrs) < 2:
+            continue
+        for i in range(len(short_nbrs)):
+            a, eid_a, len_a = short_nbrs[i]
+            ca = nodes_coords.get(a)
+            if not ca:
+                continue
+            for j in range(i + 1, len(short_nbrs)):
+                b, eid_b, len_b = short_nbrs[j]
+                if a == b or not (oneway_street_names[a] & oneway_street_names[b]):
+                    continue
+                cb = nodes_coords.get(b)
+                if cb and haversine_distance(ca[0], ca[1], cb[0], cb[1]) <= 65.0:
+                    _add_merge(len_a, w, a, edge_sig_lookup.get(eid_a, False))
+                    _add_merge(len_b, w, b, edge_sig_lookup.get(eid_b, False))
+
+    return merge_edges
+
+
 def cluster_intersection_nodes(
     candidate_node_ids: set,
     nodes_coords: dict,
@@ -148,33 +494,64 @@ def cluster_intersection_nodes(
     traffic_signal_nids: set,
     cluster_radius_m: float = 20.0,
     max_cluster_diameter_m: float = None,
+    graph_merge_edges: list = None,
+    max_graph_diameter_m: float = None,
 ):
     """
-    Clusters candidate intersection nodes into logical junctions using bounded-diameter
-    agglomerative merging on spatial grid indexing:
-    - Nodes are only grouped if centroid distance <= cluster_radius_m,
-    - Resulting cluster diameter <= max_cluster_diameter_m (default 1.8 * cluster_radius_m,
-      preventing runaway chaining along dense streets),
-    - AND they share the EXACT same elevation layer.
+    Clusters candidate intersection nodes into logical junctions using:
+    1. Graph-based topological merging along internal intersection edges (if provided),
+       bounded by max_graph_diameter_m (default max(95.0, 2.5 * cluster_radius_m)),
+    2. Bounded-diameter agglomerative spatial merging for remaining nearby nodes:
+       - Nodes are grouped if centroid distance <= cluster_radius_m,
+       - Resulting cluster diameter <= max_cluster_diameter_m (default 1.8 * cluster_radius_m),
+       - AND they share the EXACT same elevation layer.
     """
     if max_cluster_diameter_m is None:
         max_cluster_diameter_m = max(cluster_radius_m, 1.8 * cluster_radius_m)
+    if max_graph_diameter_m is None:
+        max_graph_diameter_m = max(250.0, 5.0 * cluster_radius_m)
 
     cell_size_deg = max(0.0001, cluster_radius_m / 111000.0)
     grid = defaultdict(list)
 
     valid_nids = []
+    valid_set = set()
     for nid in candidate_node_ids:
         if nid not in nodes_coords:
             continue
         valid_nids.append(nid)
+        valid_set.add(nid)
         lon, lat = nodes_coords[nid]
         layer = node_layers.get(nid, 0)
         gx = int(lon / cell_size_deg)
         gy = int(lat / cell_size_deg)
         grid[(layer, gx, gy)].append(nid)
 
-    # Collect all same-layer candidate pairs within cluster_radius_m
+    parent = {nid: nid for nid in valid_nids}
+    members = {nid: [nid] for nid in valid_nids}
+    centroids = {nid: nodes_coords[nid] for nid in valid_nids}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    # Phase 1: Graph-based merging along topological internal intersection edges
+    signalized_edges_merged = []
+    if graph_merge_edges:
+        for length_m, u, v, has_sig in sorted(graph_merge_edges, key=lambda item: item[0]):
+            if u not in valid_set or v not in valid_set:
+                continue
+            merged = _try_merge_groups(
+                u, v, find, parent, members, centroids, nodes_coords,
+                max_diameter_m=max_graph_diameter_m,
+                max_centroid_dist_m=None,
+            )
+            if (merged or find(u) == find(v)) and has_sig:
+                signalized_edges_merged.append(u)
+
+    # Phase 2: Spatial grid fallback for remaining close nodes on the same layer
     pairs = []
     for nid_a in valid_nids:
         lon_a, lat_a = nodes_coords[nid_a]
@@ -197,56 +574,14 @@ def cluster_intersection_nodes(
 
     pairs.sort(key=lambda item: item[0])
 
-    parent = {nid: nid for nid in valid_nids}
-    members = {nid: [nid] for nid in valid_nids}
-    centroids = {nid: nodes_coords[nid] for nid in valid_nids}
-
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
     for _, a, b in pairs:
-        ra = find(a)
-        rb = find(b)
-        if ra == rb:
-            continue
-
-        ca = centroids[ra]
-        cb = centroids[rb]
-        if haversine_distance(ca[0], ca[1], cb[0], cb[1]) > cluster_radius_m:
-            continue
-
-        # Enforce maximum cluster diameter so divided intersections merge without chaining streets
-        ma = members[ra]
-        mb = members[rb]
-        exceeds_diameter = False
-        for na in ma:
-            la, lta = nodes_coords[na]
-            for nb in mb:
-                lb, ltb = nodes_coords[nb]
-                if haversine_distance(la, lta, lb, ltb) > max_cluster_diameter_m:
-                    exceeds_diameter = True
-                    break
-            if exceeds_diameter:
-                break
-
-        if exceeds_diameter:
-            continue
-
-        if len(ma) < len(mb):
-            ra, rb = rb, ra
-            ma, mb = mb, ma
-
-        parent[rb] = ra
-        ma.extend(mb)
-        del members[rb]
-        del centroids[rb]
-        centroids[ra] = (
-            sum(nodes_coords[n][0] for n in ma) / len(ma),
-            sum(nodes_coords[n][1] for n in ma) / len(ma),
+        _try_merge_groups(
+            a, b, find, parent, members, centroids, nodes_coords,
+            max_diameter_m=max_cluster_diameter_m,
+            max_centroid_dist_m=cluster_radius_m,
         )
+
+    signal_roots_from_edges = {find(u) for u in signalized_edges_merged}
 
     clusters = []
     for root in valid_nids:
@@ -254,8 +589,10 @@ def cluster_intersection_nodes(
             continue
         group = members[root]
         avg_lon, avg_lat = centroids[root]
-        layer_a = node_layers.get(group[0], 0)
-        has_signals = any(n in traffic_signal_nids for n in group)
+        layer_a = min(node_layers.get(n, 0) for n in group)
+        has_signals = (root in signal_roots_from_edges) or any(
+            n in traffic_signal_nids for n in group
+        )
         clusters.append({
             "member_node_ids": group,
             "layer": layer_a,
@@ -267,10 +604,50 @@ def cluster_intersection_nodes(
     return clusters
 
 
+def _merge_contracted_edge_signals(
+    e_in: dict,
+    e_out: dict,
+    mid_node: dict,
+    new_edge_id: str,
+    edge_signals: dict,
+    is_twoway: bool,
+):
+    """Combines edge_signals entries when contracting e_in -> mid_node -> e_out."""
+    if edge_signals is None:
+        return
+    merged = []
+    len_in = e_in["total_length_m"]
+    len_out = e_out["total_length_m"]
+
+    for sig in edge_signals.get(e_out["id"], []):
+        merged.append({
+            **sig,
+            "dist_from_start_m": sig["dist_from_start_m"] + len_in,
+        })
+    for sig in edge_signals.get(e_in["id"], []):
+        merged.append({
+            **sig,
+            "dist_to_end_m": sig["dist_to_end_m"] + len_out,
+        })
+    if mid_node.get("has_traffic_lights"):
+        merged.append({
+            "dist_to_end_m": len_out,
+            "dist_from_start_m": len_in,
+            "sig_dir": None,
+            "is_oneway": not is_twoway,
+        })
+
+    if merged:
+        edge_signals[new_edge_id] = merged
+    edge_signals.pop(e_in["id"], None)
+    edge_signals.pop(e_out["id"], None)
+
+
 def contract_transit_nodes(
     sim_nodes: dict,
     sim_edges: list,
     pocket_default_length_m: float = 50.0,
+    edge_signals: dict = None,
 ) -> list:
     """
     Simplifies the graph by contracting degree-2 transit nodes (consecutive segments along
@@ -302,6 +679,37 @@ def contract_transit_nodes(
 
             inc = node["incoming_edge_ids"]
             out = node["outgoing_edge_ids"]
+
+            # Clean up collapsed self-loops on temporary TRANSIT_SPLIT_* nodes
+            if nid.startswith("TRANSIT_SPLIT_"):
+                inc_sources = {edges_by_id[eid]["from_node"] for eid in inc if eid in edges_by_id}
+                out_targets = {edges_by_id[eid]["to_node"] for eid in out if eid in edges_by_id}
+                if len(inc_sources) == 1 and inc_sources == out_targets:
+                    u = next(iter(inc_sources))
+                    if u != nid and u in sim_nodes:
+                        has_loop_sig = bool(node.get("has_traffic_lights"))
+                        if edge_signals:
+                            for eid in list(inc) + list(out):
+                                if edge_signals.get(eid):
+                                    has_loop_sig = True
+                        if has_loop_sig:
+                            sim_nodes[u]["has_traffic_lights"] = True
+                        inc_set = set(inc)
+                        out_set = set(out)
+                        sim_nodes[u]["outgoing_edge_ids"] = [
+                            eid for eid in sim_nodes[u]["outgoing_edge_ids"] if eid not in inc_set
+                        ]
+                        sim_nodes[u]["incoming_edge_ids"] = [
+                            eid for eid in sim_nodes[u]["incoming_edge_ids"] if eid not in out_set
+                        ]
+                        for eid in list(inc_set | out_set):
+                            edges_by_id.pop(eid, None)
+                            if edge_signals is not None:
+                                edge_signals.pop(eid, None)
+                        del sim_nodes[nid]
+                        changed = True
+                        total_contracted += 1
+                        continue
 
             # Case 1: Pure 1-way transit (1 incoming, 1 outgoing)
             if len(inc) == 1 and len(out) == 1:
@@ -370,6 +778,16 @@ def contract_transit_nodes(
                         new_edge_id if eid == e_out_id else eid
                         for eid in sim_nodes[w]["incoming_edge_ids"]
                     ]
+
+                # Merge edge signal metadata onto new_edge_id
+                _merge_contracted_edge_signals(
+                    e_in=e_in,
+                    e_out=e_out,
+                    mid_node=node,
+                    new_edge_id=new_edge_id,
+                    edge_signals=edge_signals,
+                    is_twoway=False,
+                )
 
                 # Remove old edges, add new edge
                 del edges_by_id[e_in_id]
@@ -490,6 +908,24 @@ def contract_transit_nodes(
                         for eid in sim_nodes[w]["outgoing_edge_ids"]
                     ]
 
+                # Merge edge signal metadata for both directions
+                _merge_contracted_edge_signals(
+                    e_in=e_u_nid,
+                    e_out=e_nid_w,
+                    mid_node=node,
+                    new_edge_id=new_uw_id,
+                    edge_signals=edge_signals,
+                    is_twoway=True,
+                )
+                _merge_contracted_edge_signals(
+                    e_in=e_w_nid,
+                    e_out=e_nid_u,
+                    mid_node=node,
+                    new_edge_id=new_wu_id,
+                    edge_signals=edge_signals,
+                    is_twoway=True,
+                )
+
                 # Clean up old edges
                 del edges_by_id[e_u_nid["id"]]
                 del edges_by_id[e_nid_w["id"]]
@@ -508,6 +944,135 @@ def contract_transit_nodes(
     return list(edges_by_id.values())
 
 
+def assign_traffic_lights_from_approaches(
+    sim_nodes: dict,
+    sim_edges: list,
+    edge_signals: dict,
+    signal_snap_radius_m: float = 45.0,
+) -> int:
+    """
+    Stage 2: Assigns has_traffic_lights on consolidated intersection vertices in the
+    finalized (vertex = intersection, edge = road) graph.
+    For every consolidated intersection node V:
+    - Keeps True if V already absorbed a signal node/internal edge during Stage 1,
+    - Otherwise inspects every incoming road approach edge (walking past any remaining
+      uncontracted TRANSIT_SPLIT_* nodes) up to signal_snap_radius_m before V.
+    If any approach carries a matching stop-line signal, V gets has_traffic_lights = True.
+    """
+    if signal_snap_radius_m <= 0.0:
+        return sum(1 for n in sim_nodes.values() if n.get("has_traffic_lights"))
+
+    edges_by_id = {e["id"]: e for e in sim_edges}
+
+    def _upstream_dist_past_splits(start_node_id: str, initial_dist: float, visited: set) -> float:
+        cur_id = start_node_id
+        acc = initial_dist
+        seen = set(visited)
+        while cur_id.startswith("TRANSIT_SPLIT_") and cur_id in sim_nodes and cur_id not in seen:
+            seen.add(cur_id)
+            inc_road = [
+                edges_by_id[eid]
+                for eid in sim_nodes[cur_id]["incoming_edge_ids"]
+                if eid in edges_by_id and edges_by_id[eid].get("highway") != "connector"
+            ]
+            if not inc_road:
+                break
+            prev_e = inc_road[0]
+            acc += prev_e["total_length_m"]
+            cur_id = prev_e["from_node"]
+        return acc
+
+    for nid, node in sim_nodes.items():
+        if nid.startswith("TRANSIT_SPLIT_") or node["type"] in ("external_entry", "centroid"):
+            continue
+        if node.get("has_traffic_lights"):
+            continue
+
+        found_signal = False
+        for eid in node["incoming_edge_ids"]:
+            if eid not in edges_by_id:
+                continue
+            cur_e = edges_by_id[eid]
+            if cur_e.get("highway") == "connector":
+                continue
+
+            offset_to_v = 0.0
+            seen_splits = {nid}
+
+            while cur_e is not None and offset_to_v <= signal_snap_radius_m:
+                for sig in edge_signals.get(cur_e["id"], []):
+                    d_to_v = sig["dist_to_end_m"] + offset_to_v
+                    if d_to_v > signal_snap_radius_m:
+                        continue
+                    if sig["is_oneway"]:
+                        found_signal = True
+                        break
+                    sig_dir = sig.get("sig_dir")
+                    if sig_dir == "forward":
+                        found_signal = True
+                        break
+                    if sig_dir == "backward":
+                        continue
+                    d_from_u = _upstream_dist_past_splits(
+                        cur_e["from_node"], sig["dist_from_start_m"], seen_splits
+                    )
+                    if d_to_v <= d_from_u + 1e-6:
+                        found_signal = True
+                        break
+
+                if found_signal:
+                    break
+
+                prev_nid = cur_e["from_node"]
+                if not prev_nid.startswith("TRANSIT_SPLIT_") or prev_nid in seen_splits or prev_nid not in sim_nodes:
+                    break
+
+                seen_splits.add(prev_nid)
+                offset_to_v += cur_e["total_length_m"]
+                if offset_to_v > signal_snap_radius_m:
+                    break
+
+                split_node = sim_nodes[prev_nid]
+                if split_node.get("has_traffic_lights"):
+                    d_from_u = _upstream_dist_past_splits(prev_nid, 0.0, seen_splits - {prev_nid})
+                    inc_splits = [
+                        edges_by_id[seid]
+                        for seid in split_node["incoming_edge_ids"]
+                        if seid in edges_by_id and edges_by_id[seid].get("highway") != "connector"
+                    ]
+                    out_splits = [
+                        edges_by_id[seid]
+                        for seid in split_node["outgoing_edge_ids"]
+                        if seid in edges_by_id and edges_by_id[seid].get("highway") != "connector"
+                    ]
+                    is_oneway_split = (len(out_splits) == 1 and len(inc_splits) <= 1)
+                    if is_oneway_split or offset_to_v <= d_from_u + 1e-6 or not inc_splits:
+                        found_signal = True
+                        break
+
+                next_inc = [
+                    edges_by_id[seid]
+                    for seid in split_node["incoming_edge_ids"]
+                    if seid in edges_by_id
+                    and edges_by_id[seid].get("highway") != "connector"
+                    and edges_by_id[seid]["from_node"] not in seen_splits
+                ]
+                if len(next_inc) != 1:
+                    break
+                cur_e = next_inc[0]
+
+            if found_signal:
+                node["has_traffic_lights"] = True
+                break
+
+    return sum(
+        1 for nid, n in sim_nodes.items()
+        if not nid.startswith("TRANSIT_SPLIT_")
+        and n["type"] not in ("external_entry", "centroid")
+        and n.get("has_traffic_lights")
+    )
+
+
 def classify_node_types(sim_nodes: dict, edges_list: list):
     """
     Assigns realistic functional transportation types to remaining network nodes:
@@ -522,6 +1087,10 @@ def classify_node_types(sim_nodes: dict, edges_list: list):
 
     for nid, node in sim_nodes.items():
         if node["type"] in ("external_entry", "centroid"):
+            continue
+        if nid.startswith("TRANSIT_SPLIT_"):
+            node["has_traffic_lights"] = False
+            node["type"] = "transit_node"
             continue
 
         incident_eids = node["incoming_edge_ids"] + node["outgoing_edge_ids"]
@@ -595,13 +1164,14 @@ def snap_traffic_signals_to_junctions(
     traffic_signal_nids: set,
     signal_snap_radius_m: float = 45.0,
     target_nids: set = None,
+    traffic_signal_directions: dict = None,
 ) -> set:
     """
-    Propagates OSM approach traffic_signal nodes (typically mapped at stop lines
-    15-45m before an intersection) along their roadway segment to the controlled
-    junction node:
-    - On one-way segments, snaps strictly to the downstream endpoint (within radius).
-    - On two-way segments, snaps to the closer endpoint (within radius).
+    Propagates OSM approach traffic_signal nodes along the roadway graph (ignoring
+    degree-2 way-split nodes) up to signal_snap_radius_m along the polyline:
+    - On one-way paths, walks strictly downstream to the first reachable junction.
+    - On two-way paths, respects traffic_signals:direction if provided; otherwise
+      snaps to the closest reachable junction within signal_snap_radius_m.
     - If target_nids is provided, snaps only onto nodes in target_nids (true junctions).
     """
     if not traffic_signal_nids or signal_snap_radius_m <= 0.0:
@@ -610,46 +1180,98 @@ def snap_traffic_signals_to_junctions(
     allowed_targets = candidate_nids if target_nids is None else target_nids
     snapped = set(traffic_signal_nids)
 
+    dir_adj = defaultdict(list)
+    way_fwd_nbrs = defaultdict(set)
+    way_bwd_nbrs = defaultdict(set)
+
     for w in skeleton_ways:
         nids = w.get("node_ids", [])
         if len(nids) < 2:
             continue
 
         is_oneway, is_reverse = _parse_oneway_flags(w)
-        sub_nids = [nids[0]]
+        for i in range(len(nids) - 1):
+            a, b = nids[i], nids[i + 1]
+            if a in nodes_coords and b in nodes_coords:
+                d = haversine_distance(
+                    nodes_coords[a][0], nodes_coords[a][1],
+                    nodes_coords[b][0], nodes_coords[b][1],
+                )
+            else:
+                d = float("inf")
 
-        for i in range(1, len(nids)):
-            nid = nids[i]
-            sub_nids.append(nid)
+            if is_oneway and not is_reverse:
+                dir_adj[a].append((b, d, True))
+            elif is_oneway and is_reverse:
+                dir_adj[b].append((a, d, True))
+            else:
+                dir_adj[a].append((b, d, False))
+                dir_adj[b].append((a, d, False))
+                way_fwd_nbrs[a].add(b)
+                way_bwd_nbrs[b].add(a)
 
-            if nid in candidate_nids or i == len(nids) - 1:
-                u_nid, v_nid = sub_nids[0], sub_nids[-1]
-                u_coord = nodes_coords.get(u_nid)
-                v_coord = nodes_coords.get(v_nid)
+    for sn in traffic_signal_nids:
+        if sn not in dir_adj:
+            continue
 
-                for sn in sub_nids:
-                    if sn not in traffic_signal_nids:
-                        continue
-                    sn_coord = nodes_coords.get(sn)
-                    if not sn_coord:
-                        continue
+        sig_dir = None
+        if traffic_signal_directions:
+            sig_dir = (
+                traffic_signal_directions.get(sn)
+                or traffic_signal_directions.get(str(sn))
+            )
+            if sig_dir:
+                sig_dir = str(sig_dir).strip().lower()
 
-                    du = haversine_distance(sn_coord[0], sn_coord[1], u_coord[0], u_coord[1]) if u_coord else float("inf")
-                    dv = haversine_distance(sn_coord[0], sn_coord[1], v_coord[0], v_coord[1]) if v_coord else float("inf")
+        # State: (dist_m, used_twoway, node_id)
+        best_dist = {sn: 0.0}
+        heap = []
 
-                    if is_oneway and not is_reverse:
-                        if dv <= signal_snap_radius_m and v_nid in allowed_targets:
-                            snapped.add(v_nid)
-                    elif is_oneway and is_reverse:
-                        if du <= signal_snap_radius_m and u_nid in allowed_targets:
-                            snapped.add(u_nid)
-                    else:
-                        if du <= dv and du <= signal_snap_radius_m and u_nid in allowed_targets:
-                            snapped.add(u_nid)
-                        elif dv < du and dv <= signal_snap_radius_m and v_nid in allowed_targets:
-                            snapped.add(v_nid)
+        for nbr, step_d, is_ow in dir_adj[sn]:
+            if step_d > signal_snap_radius_m:
+                continue
+            if not is_ow:
+                if sig_dir == "forward" and nbr not in way_fwd_nbrs.get(sn, set()):
+                    continue
+                if sig_dir == "backward" and nbr not in way_bwd_nbrs.get(sn, set()):
+                    continue
+            used_tw = not is_ow
+            if step_d < best_dist.get(nbr, float("inf")):
+                best_dist[nbr] = step_d
+                heapq.heappush(heap, (step_d, used_tw, nbr))
 
-                sub_nids = [nid]
+        reached_oneway = []
+        reached_twoway = []
+
+        while heap:
+            cur_d, used_tw, cur = heapq.heappop(heap)
+            if cur_d > best_dist.get(cur, float("inf")):
+                continue
+            if cur != sn and cur in allowed_targets:
+                if used_tw:
+                    reached_twoway.append((cur_d, cur))
+                else:
+                    reached_oneway.append((cur_d, cur))
+                continue  # Stop at the first junction along each approach
+
+            for nbr, step_d, is_ow in dir_adj.get(cur, []):
+                nd = cur_d + step_d
+                if nd <= signal_snap_radius_m and nd < best_dist.get(nbr, float("inf")):
+                    best_dist[nbr] = nd
+                    heapq.heappush(heap, (nd, used_tw or (not is_ow), nbr))
+
+        for _, target in reached_oneway:
+            snapped.add(target)
+
+        if reached_twoway:
+            if sig_dir in ("forward", "backward"):
+                for _, target in reached_twoway:
+                    snapped.add(target)
+            else:
+                min_d = min(d for d, _ in reached_twoway)
+                for d, target in reached_twoway:
+                    if d <= min_d + 1e-6:
+                        snapped.add(target)
 
     return snapped
 
@@ -670,6 +1292,7 @@ def build_simulation_graph(
     ext_entries = contracted_data.get("external_entries", [])
     connectors = contracted_data.get("connectors", [])
     traffic_signal_set = set(contracted_data.get("traffic_signals", []))
+    traffic_signal_directions = contracted_data.get("traffic_signal_directions", {})
 
     # Convert nodes dict keys to int if necessary
     nodes_coords = {}
@@ -679,10 +1302,9 @@ def build_simulation_graph(
         except Exception:
             nodes_coords[k] = (float(v[0]), float(v[1]))
 
-    # Map node layers based on ways
     # Map node layers and identify junctions:
-    # A junction is any way endpoint, or any node shared across multiple ways
     node_layers = {}
+    node_layers_set = defaultdict(set)
     node_way_count = defaultdict(int)
     node_highway_types = defaultdict(set)
     skeleton_adj = defaultdict(set)
@@ -697,6 +1319,7 @@ def build_simulation_graph(
             way_endpoints.add(nids[-1])
         for i, nid in enumerate(nids):
             node_layers[nid] = max(node_layers.get(nid, 0), layer)
+            node_layers_set[nid].add(layer)
             node_way_count[nid] += 1
             if hw:
                 node_highway_types[nid].add(hw)
@@ -704,49 +1327,73 @@ def build_simulation_graph(
                 skeleton_adj[nid].add(nids[i + 1])
                 skeleton_adj[nids[i + 1]].add(nid)
 
-    true_junction_nids = {nid for nid, nbrs in skeleton_adj.items() if len(nbrs) >= 3}
+    layer_change_nids = {nid for nid, ls in node_layers_set.items() if len(ls) > 1}
 
-    # Candidate nodes for intersection clustering:
-    # 1. Way endpoints
-    # 2. Nodes shared by 2 or more ways (crossing / branch)
-    # 3. Gateways connected to residential centroids
-    # 4. External entries
-    candidate_nids = set(way_endpoints)
+    ext_entry_nids = set()
+    for e in ext_entries:
+        if "node_ids" in e:
+            ext_entry_nids.update(e["node_ids"])
+        elif "node_id" in e:
+            ext_entry_nids.add(e["node_id"])
+
+    valid_gateway_nids = set()
+    for c in connectors:
+        gw_nid = c.get("to") or c.get("gateway_node_id")
+        if gw_nid is None or gw_nid in ext_entry_nids:
+            continue
+        hw_types = node_highway_types.get(gw_nid, set())
+        if hw_types and all(h in ("motorway", "motorway_link") for h in hw_types):
+            continue
+        valid_gateway_nids.add(gw_nid)
+
+    arterial_junction_nids = {nid for nid, nbrs in skeleton_adj.items() if len(nbrs) >= 3}
+
+    # True junctions include branching skeleton nodes, centroid gateways, and external entries
+    true_junction_nids = (
+        arterial_junction_nids
+        | valid_gateway_nids
+        | ext_entry_nids
+    )
+
+    # Real junction candidates (excluding pure degree-2 OSM way-split nodes)
+    junction_candidate_nids = (
+        {nid for nid, nbrs in skeleton_adj.items() if len(nbrs) != 2}
+        | valid_gateway_nids
+        | ext_entry_nids
+        | layer_change_nids
+    )
+
+    # All split points needed to slice skeleton_ways into directed edges
+    candidate_nids = set(way_endpoints) | junction_candidate_nids
     for nid, count in node_way_count.items():
         if count >= 2:
             candidate_nids.add(nid)
 
-    for c in connectors:
-        gw_nid = c.get("to") or c.get("gateway_node_id")
-        if gw_nid is not None:
-            candidate_nids.add(gw_nid)
+    transit_split_nids = candidate_nids - junction_candidate_nids
 
-    for e in ext_entries:
-        if "node_ids" in e:
-            candidate_nids.update(e["node_ids"])
-        elif "node_id" in e:
-            candidate_nids.add(e["node_id"])
-
-    snapped_signal_set = snap_traffic_signals_to_junctions(
+    # Stage 1: Consolidate raw OSM junctions into logical intersection vertices
+    # (signal positions along approach edges are preserved for Stage 2)
+    graph_merge_edges = extract_graph_junction_merge_edges(
         skeleton_ways=skeleton_ways,
-        candidate_nids=candidate_nids,
-        nodes_coords=nodes_coords,
-        traffic_signal_nids=traffic_signal_set,
-        signal_snap_radius_m=signal_snap_radius_m,
-        target_nids=true_junction_nids,
-    )
-    print(
-        f"[*] Snapped OSM traffic signals along approaches (radius={signal_snap_radius_m}m): "
-        f"{len(traffic_signal_set):,} raw -> {len(snapped_signal_set & candidate_nids):,} junction nodes."
-    )
-
-    print(f"[*] Clustering {len(candidate_nids):,} candidate junction nodes (radius={cluster_radius_m}m)...")
-    clusters = cluster_intersection_nodes(
-        candidate_node_ids=candidate_nids,
+        junction_candidate_nids=junction_candidate_nids,
         nodes_coords=nodes_coords,
         node_layers=node_layers,
-        traffic_signal_nids=snapped_signal_set,
+        traffic_signal_nids=traffic_signal_set,
+        arterial_junction_nids=arterial_junction_nids,
+        gateway_nids=valid_gateway_nids,
+        layer_change_nids=layer_change_nids,
+    )
+    print(
+        f"[*] Stage 1: Clustering {len(junction_candidate_nids):,} junction candidates "
+        f"(graph merge edges={len(graph_merge_edges):,}, radius={cluster_radius_m}m)..."
+    )
+    clusters = cluster_intersection_nodes(
+        candidate_node_ids=junction_candidate_nids,
+        nodes_coords=nodes_coords,
+        node_layers=node_layers,
+        traffic_signal_nids=traffic_signal_set,
         cluster_radius_m=cluster_radius_m,
+        graph_merge_edges=graph_merge_edges,
     )
     print(f"[+] Formed {len(clusters):,} consolidated intersection junctions.")
 
@@ -769,6 +1416,25 @@ def build_simulation_graph(
             "outgoing_edge_ids": [],
             "topology_clockwise": [],
             "_incident_bearings": {},  # edge_id -> angle
+        }
+
+    # Add temporary singleton nodes for degree-2 way splits (contracted later by contract_transit_nodes)
+    for nid in transit_split_nids:
+        if nid in node_to_cluster_id or nid not in nodes_coords:
+            continue
+        tid = f"TRANSIT_SPLIT_{nid}"
+        node_to_cluster_id[nid] = tid
+        lon, lat = nodes_coords[nid]
+        sim_nodes[tid] = {
+            "id": tid,
+            "type": "intersection",
+            "has_traffic_lights": nid in traffic_signal_set,
+            "layer": node_layers.get(nid, 0),
+            "coords": [round(lon, 7), round(lat, 7)],
+            "incoming_edge_ids": [],
+            "outgoing_edge_ids": [],
+            "topology_clockwise": [],
+            "_incident_bearings": {},
         }
 
     # Add external entry nodes (E1..Em)
@@ -832,7 +1498,21 @@ def build_simulation_graph(
 
     # Extract directed edges from skeleton ways
     sim_edges = []
+    edge_signals = {}
     edge_counter = 0
+
+    def _get_sig_dir(nid):
+        if not traffic_signal_directions:
+            return None
+        val = traffic_signal_directions.get(nid) or traffic_signal_directions.get(str(nid))
+        return str(val).strip().lower() if val else None
+
+    def _flip_sig_dir(sig_dir: str):
+        if sig_dir == "forward":
+            return "backward"
+        if sig_dir == "backward":
+            return "forward"
+        return sig_dir
 
     def add_directed_edge(
         u: str,
@@ -843,6 +1523,7 @@ def build_simulation_graph(
         turn_lanes_tag: str,
         highway_class: str,
         road_name: str,
+        signals_meta: list = None,
     ):
         nonlocal edge_counter
         if u == v or len(coords) < 2:
@@ -853,6 +1534,9 @@ def build_simulation_graph(
         total_len = polyline_length(coords)
         if total_len < 0.5:
             return  # skip sub-meter artifacts
+
+        if signals_meta:
+            edge_signals[edge_id] = signals_meta
 
         # Part A / Part B partition
         part_b_len = min(pocket_default_length_m, 0.5 * total_len)
@@ -933,32 +1617,59 @@ def build_simulation_graph(
                 u_cluster = node_to_cluster_id.get(u_nid)
                 v_cluster = node_to_cluster_id.get(v_nid)
 
-                if u_cluster and v_cluster and u_cluster != v_cluster:
-                    if not is_reverse:
-                        add_directed_edge(
-                            u=u_cluster,
-                            v=v_cluster,
-                            coords=sub_coords,
-                            speed_limit=speed_limit,
-                            lanes_count=lanes_count,
-                            turn_lanes_tag=turn_lanes_fwd,
-                            highway_class=hw,
-                            road_name=name,
-                        )
-                    if not is_oneway or is_reverse:
-                        # Add reverse directed edge
-                        rev_coords = list(reversed(sub_coords))
-                        rev_turn_lanes = turn_lanes_bwd if not is_reverse else (turn_lanes_bwd or turn_lanes_fwd)
-                        add_directed_edge(
-                            u=v_cluster,
-                            v=u_cluster,
-                            coords=rev_coords,
-                            speed_limit=speed_limit,
-                            lanes_count=lanes_count,
-                            turn_lanes_tag=rev_turn_lanes,
-                            highway_class=hw,
-                            road_name=name,
-                        )
+                if u_cluster and v_cluster:
+                    if u_cluster == v_cluster:
+                        # Internal collapsed segment: preserve any raw signal directly on the cluster
+                        if u_cluster in sim_nodes and any(sn in traffic_signal_set for sn in sub_nids):
+                            sim_nodes[u_cluster]["has_traffic_lights"] = True
+                    else:
+                        if not is_reverse:
+                            fwd_signals = []
+                            for s_idx in range(1, len(sub_nids) - 1):
+                                sn = sub_nids[s_idx]
+                                if sn in traffic_signal_set:
+                                    fwd_signals.append({
+                                        "dist_from_start_m": polyline_length(sub_coords[:s_idx + 1]),
+                                        "dist_to_end_m": polyline_length(sub_coords[s_idx:]),
+                                        "sig_dir": _get_sig_dir(sn),
+                                        "is_oneway": is_oneway,
+                                    })
+                            add_directed_edge(
+                                u=u_cluster,
+                                v=v_cluster,
+                                coords=sub_coords,
+                                speed_limit=speed_limit,
+                                lanes_count=lanes_count,
+                                turn_lanes_tag=turn_lanes_fwd,
+                                highway_class=hw,
+                                road_name=name,
+                                signals_meta=fwd_signals,
+                            )
+                        if not is_oneway or is_reverse:
+                            # Add reverse directed edge
+                            rev_coords = list(reversed(sub_coords))
+                            rev_turn_lanes = turn_lanes_bwd if not is_reverse else (turn_lanes_bwd or turn_lanes_fwd)
+                            rev_signals = []
+                            for s_idx in range(1, len(sub_nids) - 1):
+                                sn = sub_nids[s_idx]
+                                if sn in traffic_signal_set:
+                                    rev_signals.append({
+                                        "dist_from_start_m": polyline_length(sub_coords[s_idx:]),
+                                        "dist_to_end_m": polyline_length(sub_coords[:s_idx + 1]),
+                                        "sig_dir": _flip_sig_dir(_get_sig_dir(sn)),
+                                        "is_oneway": is_oneway,
+                                    })
+                            add_directed_edge(
+                                u=v_cluster,
+                                v=u_cluster,
+                                coords=rev_coords,
+                                speed_limit=speed_limit,
+                                lanes_count=lanes_count,
+                                turn_lanes_tag=rev_turn_lanes,
+                                highway_class=hw,
+                                road_name=name,
+                                signals_meta=rev_signals,
+                            )
 
                 # Reset sub-segment
                 sub_nids = [nid]
@@ -967,6 +1678,8 @@ def build_simulation_graph(
     # Connect residential centroids via radial connector edges
     print(f"[*] Integrating {len(connectors):,} residential centroid connectors...")
     filtered_motorway_connectors = 0
+    filtered_ext_entry_connectors = 0
+    aggregated_connectors = {}
 
     for c in connectors:
         c_from = c.get("from")
@@ -981,28 +1694,54 @@ def build_simulation_graph(
         cid_str = centroid_node_ids.get(c_from)
         gw_cluster = node_to_cluster_id.get(gw_nid)
 
-        if cid_str and gw_cluster and cid_str in sim_nodes and gw_cluster in sim_nodes:
-            c_coords = sim_nodes[cid_str]["coords"]
-            gw_coords = sim_nodes[gw_cluster]["coords"]
-            conn_coords = [c_coords, gw_coords]
+        if not (cid_str and gw_cluster and cid_str in sim_nodes and gw_cluster in sim_nodes):
+            continue
 
-            # Bi-directional flow between neighborhood centroid and arterial gateway
+        if gw_nid in ext_entry_nids or sim_nodes[gw_cluster]["type"] == "external_entry":
+            filtered_ext_entry_connectors += 1
+            continue
+
+        pair_key = (cid_str, gw_cluster)
+        agg = aggregated_connectors.get(pair_key)
+        if agg is None:
+            agg = {
+                "can_enter_block": False,
+                "can_exit_block": False,
+                "raw_gws": set(),
+            }
+            aggregated_connectors[pair_key] = agg
+
+        agg["can_enter_block"] = agg["can_enter_block"] or bool(c.get("can_enter_block", True))
+        agg["can_exit_block"] = agg["can_exit_block"] or bool(c.get("can_exit_block", True))
+        agg["raw_gws"].add(gw_nid)
+
+    deduped_connector_merges = 0
+    for (cid_str, gw_cluster), agg in aggregated_connectors.items():
+        c_coords = sim_nodes[cid_str]["coords"]
+        gw_coords = sim_nodes[gw_cluster]["coords"]
+        conn_coords = [c_coords, gw_coords]
+        conn_lanes = max(1, len(agg["raw_gws"]))
+        if conn_lanes > 1:
+            deduped_connector_merges += (conn_lanes - 1)
+
+        if agg["can_exit_block"]:
             add_directed_edge(
                 u=cid_str,
                 v=gw_cluster,
                 coords=conn_coords,
                 speed_limit=30,
-                lanes_count=1,
+                lanes_count=conn_lanes,
                 turn_lanes_tag=None,
                 highway_class="connector",
                 road_name="Łącznik osiedlowy",
             )
+        if agg["can_enter_block"]:
             add_directed_edge(
                 u=gw_cluster,
                 v=cid_str,
                 coords=list(reversed(conn_coords)),
                 speed_limit=30,
-                lanes_count=1,
+                lanes_count=conn_lanes,
                 turn_lanes_tag=None,
                 highway_class="connector",
                 road_name="Łącznik osiedlowy",
@@ -1010,6 +1749,10 @@ def build_simulation_graph(
 
     if filtered_motorway_connectors > 0:
         print(f"[-] Access control filter: removed {filtered_motorway_connectors} illegal connectors leading directly into motorways/freeways.")
+    if filtered_ext_entry_connectors > 0:
+        print(f"[-] Boundary filter: removed {filtered_ext_entry_connectors} connectors attached to external_entry nodes.")
+    if deduped_connector_merges > 0:
+        print(f"[*] Deduplicated {deduped_connector_merges} parallel connector pairs sharing the same (centroid, intersection) nodes.")
 
     # Contract degree-2 transit nodes (consecutive 1-in-1-out or 2-way segments without junctions)
     print(f"[*] Contracting degree-2 transit nodes and unifying continuous segments...")
@@ -1017,6 +1760,19 @@ def build_simulation_graph(
         sim_nodes=sim_nodes,
         sim_edges=sim_edges,
         pocket_default_length_m=pocket_default_length_m,
+        edge_signals=edge_signals,
+    )
+
+    # Stage 2: Detect traffic lights on finalized (vertex = intersection, edge = road) graph
+    sig_count = assign_traffic_lights_from_approaches(
+        sim_nodes=sim_nodes,
+        sim_edges=sim_edges,
+        edge_signals=edge_signals,
+        signal_snap_radius_m=signal_snap_radius_m,
+    )
+    print(
+        f"[*] Stage 2: Assigned traffic lights from approach edges (radius={signal_snap_radius_m}m): "
+        f"{len(traffic_signal_set):,} raw OSM signals -> {sig_count:,} signalized junctions."
     )
 
     # Classify realistic functional node types (signals, merge/diverge, priority, entries, centroids)
