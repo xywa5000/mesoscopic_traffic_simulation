@@ -1845,6 +1845,7 @@ def plot_simulation_graph_preview(
 
     nodes = graph_data["nodes"]
     edges = graph_data["edges"]
+    node_coords_by_id = {n["id"]: n["coords"] for n in nodes}
 
     if bbox is not None:
         min_lon, min_lat, max_lon, max_lat = bbox
@@ -1867,14 +1868,22 @@ def plot_simulation_graph_preview(
 
     for e in edges:
         coords = e["coords"]
-        if bbox is not None and not any(_in_box(pt[0], pt[1]) for pt in coords):
+        draw_coords = list(coords)
+        if len(draw_coords) >= 2:
+            u_pt = node_coords_by_id.get(e.get("from_node"))
+            v_pt = node_coords_by_id.get(e.get("to_node"))
+            if u_pt is not None:
+                draw_coords[0] = u_pt
+            if v_pt is not None:
+                draw_coords[-1] = v_pt
+        if bbox is not None and not any(_in_box(pt[0], pt[1]) for pt in draw_coords):
             continue
         if e.get("highway") == "connector":
-            connector_lines.append(coords)
+            connector_lines.append(draw_coords)
         else:
-            arterial_lines.append(coords)
-            if len(coords) >= 2:
-                pocket_lines.append([coords[-2], coords[-1]])
+            arterial_lines.append(draw_coords)
+            if len(draw_coords) >= 2:
+                pocket_lines.append([draw_coords[-2], draw_coords[-1]])
 
     conn_lw = 0.85 if is_zoom else 0.45
     art_lw = 1.35 if is_zoom else 0.75
