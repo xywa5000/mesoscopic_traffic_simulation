@@ -944,6 +944,141 @@ def contract_transit_nodes(
     return list(edges_by_id.values())
 
 
+def _signed_lateral_offset_m(coords: list) -> float:
+    """
+    Returns the maximum-magnitude signed lateral offset (in meters) of interior
+    polyline points from the chord connecting coords[0] -> coords[-1].
+    Positive = left of directed chord, negative = right of directed chord.
+    """
+    if len(coords) < 3:
+        return 0.0
+    x0, y0 = coords[0][0], coords[0][1]
+    x1, y1 = coords[-1][0], coords[-1][1]
+    lat_rad = math.radians(0.5 * (y0 + y1))
+    cos_lat = math.cos(lat_rad)
+    m_per_deg_lat = 111320.0
+    m_per_deg_lon = 111320.0 * cos_lat
+
+    dx = (x1 - x0) * m_per_deg_lon
+    dy = (y1 - y0) * m_per_deg_lat
+    chord_len = math.hypot(dx, dy)
+    if chord_len < 1e-6:
+        return 0.0
+
+    best_offset = 0.0
+    for pt in coords[1:-1]:
+        px = (pt[0] - x0) * m_per_deg_lon
+        py = (pt[1] - y0) * m_per_deg_lat
+        signed_dist = (dx * py - dy * px) / chord_len
+        if abs(signed_dist) > abs(best_offset):
+            best_offset = signed_dist
+    return best_offset
+
+
+def _turn_semantic_rank(lane_turns: list) -> float:
+    """Returns average left-to-right rank (-1=left, 0=through, +1=right) for tie-breaking."""
+    if not lane_turns:
+        return 0.0
+    total = 0.0
+    for t in lane_turns:
+        s = str(t).lower()
+        if "left" in s or "reverse" in s:
+            total -= 1.0
+        elif "right" in s:
+            total += 1.0
+    return total / len(lane_turns)
+
+
+def merge_parallel_road_edges(
+    sim_nodes: dict,
+    sim_edges: list,
+    edge_signals: dict = None,
+) -> tuple[list, int]:
+    """
+    Merges parallel directed road edges sharing the exact same (from_node, to_node) pair
+    (e.g., a main carriageway and a separate right-turn slip lane from X into junction V).
+    Preserves the main edge's geometry/attributes while summing Part B lanes and
+    concatenating lane_turns in left-to-right order.
+    """
+    grouped: dict[tuple[str, str], list] = {}
+    connectors = []
+
+    for e in sim_edges:
+        if e.get("highway") == "connector":
+            connectors.append(e)
+            continue
+        key = (e["from_node"], e["to_node"])
+        grouped.setdefault(key, []).append(e)
+
+    def _primary_score(e: dict) -> tuple:
+        hw = str(e.get("highway") or "")
+        is_not_link = 0 if hw.endswith("_link") else 1
+        turns = e["part_b"].get("lane_turns") or []
+        has_through = 1 if any("through" in str(t) for t in turns) else 0
+        return (
+            is_not_link,
+            has_through,
+            e["part_b"]["lanes_count"],
+            e["part_a"]["lanes_count"],
+            e.get("speed_limit_kmh", 0),
+            -e.get("total_length_m", 0.0),
+        )
+
+    merged_edges = list(connectors)
+    removed_ids = set()
+    total_merged_count = 0
+
+    for (u, v), group in grouped.items():
+        if len(group) == 1:
+            merged_edges.append(group[0])
+            continue
+
+        primary = max(group, key=_primary_score)
+
+        # Order edges left-to-right relative to u -> v
+        ordered = sorted(
+            group,
+            key=lambda e: (
+                -round(_signed_lateral_offset_m(e["coords"]), 3),
+                _turn_semantic_rank(e["part_b"].get("lane_turns") or []),
+                e["id"],
+            ),
+        )
+
+        merged_lanes_b = 0
+        merged_turns = []
+        for e in ordered:
+            lb = max(1, int(e["part_b"]["lanes_count"]))
+            turns = list(e["part_b"].get("lane_turns") or [])
+            if len(turns) != lb:
+                turns = generate_default_lane_turns(lb)
+            merged_lanes_b += lb
+            merged_turns.extend(turns)
+
+        primary["part_b"]["lanes_count"] = merged_lanes_b
+        primary["part_b"]["lane_turns"] = merged_turns
+
+        for e in group:
+            if e["id"] == primary["id"]:
+                continue
+            removed_ids.add(e["id"])
+            total_merged_count += 1
+            if edge_signals is not None:
+                other_sigs = edge_signals.pop(e["id"], None)
+                if other_sigs and primary["id"] not in edge_signals:
+                    edge_signals[primary["id"]] = other_sigs
+
+        merged_edges.append(primary)
+
+    if removed_ids:
+        for node in sim_nodes.values():
+            node["incoming_edge_ids"] = [eid for eid in node["incoming_edge_ids"] if eid not in removed_ids]
+            node["outgoing_edge_ids"] = [eid for eid in node["outgoing_edge_ids"] if eid not in removed_ids]
+
+    print(f"[+] Parallel edge merging: consolidated {total_merged_count:,} parallel slip/branch edges into main approaches.")
+    return merged_edges, total_merged_count
+
+
 def assign_traffic_lights_from_approaches(
     sim_nodes: dict,
     sim_edges: list,
@@ -1762,6 +1897,20 @@ def build_simulation_graph(
         pocket_default_length_m=pocket_default_length_m,
         edge_signals=edge_signals,
     )
+
+    # Merge parallel directed road edges sharing the same (from_node, to_node) (e.g. slip lanes)
+    sim_edges, parallel_merged = merge_parallel_road_edges(
+        sim_nodes=sim_nodes,
+        sim_edges=sim_edges,
+        edge_signals=edge_signals,
+    )
+    if parallel_merged > 0:
+        sim_edges = contract_transit_nodes(
+            sim_nodes=sim_nodes,
+            sim_edges=sim_edges,
+            pocket_default_length_m=pocket_default_length_m,
+            edge_signals=edge_signals,
+        )
 
     # Stage 2: Detect traffic lights on finalized (vertex = intersection, edge = road) graph
     sig_count = assign_traffic_lights_from_approaches(

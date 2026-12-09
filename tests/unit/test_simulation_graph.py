@@ -679,3 +679,101 @@ def test_connector_deduplication_and_external_entry_exclusion():
     assert len(conn_edges) == 1
     assert conn_edges[0]["to_node"] == "CENTROID_C1"
     assert conn_edges[0]["part_a"]["lanes_count"] == 2
+
+
+def test_parallel_right_turn_slip_lane_merges_into_main_approach():
+    # Road approaches intersection (node 3) from West (node 1) via diverge node 2.
+    # At node 2 (outside cluster_radius_m=20m from node 3), a separate right-turn slip lane
+    # splits off to the south (right side of W->E) and reconnects to the same intersection (node 3).
+    # Both X->V edges must merge into one approach with 3 Part B lanes: ["left", "through", "right"],
+    # and node 2 (now degree-2) should be contracted cleanly.
+    toy_data = {
+        "skeleton_nodes": {
+            "1": [17.00000, 51.00000],
+            "2": [17.00150, 51.00000],   # diverge ~105m east of 1
+            "20": [17.00200, 50.99970],  # slip lane intermediate point bowing south (right)
+            "3": [17.00250, 51.00000],   # main intersection ~70m east of 2
+            "4": [17.00250, 51.00100],   # north arm
+            "5": [17.00350, 51.00000],   # east arm
+        },
+        "skeleton_ways": [
+            {
+                "id": 10,
+                "name": "Główna",
+                "highway": "primary",
+                "rank": 3,
+                "oneway": "yes",
+                "lanes": 2,
+                "turn_lanes": "left|through",
+                "maxspeed": "50",
+                "layer": 0,
+                "node_ids": [1, 2, 3],
+                "coords": [
+                    [17.00000, 51.00000],
+                    [17.00150, 51.00000],
+                    [17.00250, 51.00000],
+                ],
+            },
+            {
+                "id": 11,
+                "name": "Główna prawoskręt",
+                "highway": "primary_link",
+                "rank": 3,
+                "oneway": "yes",
+                "lanes": 1,
+                "turn_lanes": "right",
+                "maxspeed": "40",
+                "layer": 0,
+                "node_ids": [2, 20, 3],
+                "coords": [
+                    [17.00150, 51.00000],
+                    [17.00200, 50.99970],
+                    [17.00250, 51.00000],
+                ],
+            },
+            {
+                "id": 12,
+                "name": "Poprzeczna N",
+                "highway": "primary",
+                "rank": 3,
+                "oneway": "yes",
+                "lanes": 1,
+                "maxspeed": "50",
+                "layer": 0,
+                "node_ids": [3, 4],
+                "coords": [[17.00250, 51.00000], [17.00250, 51.00100]],
+            },
+            {
+                "id": 13,
+                "name": "Główna E",
+                "highway": "primary",
+                "rank": 3,
+                "oneway": "yes",
+                "lanes": 2,
+                "maxspeed": "50",
+                "layer": 0,
+                "node_ids": [3, 5],
+                "coords": [[17.00250, 51.00000], [17.00350, 51.00000]],
+            },
+        ],
+        "centroids": [],
+        "external_entries": [],
+        "connectors": [],
+        "traffic_signals": [3],
+    }
+
+    graph = build_simulation_graph(toy_data, cluster_radius_m=20.0, pocket_default_length_m=50.0)
+    nodes_by_id = {n["id"]: n for n in graph["nodes"]}
+
+    # Find the main intersection node (at node 3 coords)
+    junction = next(n for n in graph["nodes"] if len(n["outgoing_edge_ids"]) == 2)
+    assert len(junction["incoming_edge_ids"]) == 1
+
+    incoming_edge = next(e for e in graph["edges"] if e["id"] == junction["incoming_edge_ids"][0])
+    assert incoming_edge["highway"] == "primary"
+    assert incoming_edge["part_a"]["lanes_count"] == 2
+    assert incoming_edge["part_b"]["lanes_count"] == 3
+    assert incoming_edge["part_b"]["lane_turns"] == ["left", "through", "right"]
+    # Diverge node 2 was contracted into a single edge from node 1 to node 3
+    assert len(nodes_by_id) == 4
+    assert len(graph["edges"]) == 3
