@@ -679,3 +679,147 @@ def test_connector_deduplication_and_external_entry_exclusion():
     assert len(conn_edges) == 1
     assert conn_edges[0]["to_node"] == "CENTROID_C1"
     assert conn_edges[0]["part_a"]["lanes_count"] == 2
+
+
+def test_parallel_right_turn_slip_lane_merges_into_main_approach():
+    # Road approaches intersection (node 3) from West (node 1) via diverge node 2.
+    # At node 2 (outside cluster_radius_m=20m from node 3), a separate right-turn slip lane
+    # splits off to the south (right side of W->E) and reconnects to the same intersection (node 3).
+    # Both X->V edges must merge into one approach with 3 Part B lanes: ["left", "through", "right"],
+    # and node 2 (now degree-2) should be contracted cleanly.
+    toy_data = {
+        "skeleton_nodes": {
+            "1": [17.00000, 51.00000],
+            "2": [17.00150, 51.00000],   # diverge ~105m east of 1
+            "20": [17.00200, 50.99970],  # slip lane intermediate point bowing south (right)
+            "3": [17.00250, 51.00000],   # main intersection ~70m east of 2
+            "4": [17.00250, 51.00100],   # north arm
+            "5": [17.00350, 51.00000],   # east arm
+        },
+        "skeleton_ways": [
+            {
+                "id": 10,
+                "name": "Główna",
+                "highway": "primary",
+                "rank": 3,
+                "oneway": "yes",
+                "lanes": 2,
+                "turn_lanes": "left|through",
+                "maxspeed": "50",
+                "layer": 0,
+                "node_ids": [1, 2, 3],
+                "coords": [
+                    [17.00000, 51.00000],
+                    [17.00150, 51.00000],
+                    [17.00250, 51.00000],
+                ],
+            },
+            {
+                "id": 11,
+                "name": "Główna prawoskręt",
+                "highway": "primary_link",
+                "rank": 3,
+                "oneway": "yes",
+                "lanes": 1,
+                "turn_lanes": "right",
+                "maxspeed": "40",
+                "layer": 0,
+                "node_ids": [2, 20, 3],
+                "coords": [
+                    [17.00150, 51.00000],
+                    [17.00200, 50.99970],
+                    [17.00250, 51.00000],
+                ],
+            },
+            {
+                "id": 12,
+                "name": "Poprzeczna N",
+                "highway": "primary",
+                "rank": 3,
+                "oneway": "yes",
+                "lanes": 1,
+                "maxspeed": "50",
+                "layer": 0,
+                "node_ids": [3, 4],
+                "coords": [[17.00250, 51.00000], [17.00250, 51.00100]],
+            },
+            {
+                "id": 13,
+                "name": "Główna E",
+                "highway": "primary",
+                "rank": 3,
+                "oneway": "yes",
+                "lanes": 2,
+                "maxspeed": "50",
+                "layer": 0,
+                "node_ids": [3, 5],
+                "coords": [[17.00250, 51.00000], [17.00350, 51.00000]],
+            },
+        ],
+        "centroids": [],
+        "external_entries": [],
+        "connectors": [],
+        "traffic_signals": [3],
+    }
+
+    graph = build_simulation_graph(toy_data, cluster_radius_m=20.0, pocket_default_length_m=50.0)
+    nodes_by_id = {n["id"]: n for n in graph["nodes"]}
+
+    # Find the main intersection node (at node 3 coords)
+    junction = next(n for n in graph["nodes"] if len(n["outgoing_edge_ids"]) == 2)
+    assert len(junction["incoming_edge_ids"]) == 1
+
+    incoming_edge = next(e for e in graph["edges"] if e["id"] == junction["incoming_edge_ids"][0])
+    assert incoming_edge["highway"] == "primary"
+    assert incoming_edge["part_a"]["lanes_count"] == 2
+    assert incoming_edge["part_b"]["lanes_count"] == 3
+    assert incoming_edge["part_b"]["lane_turns"] == ["left", "through", "right"]
+    # Diverge node 2 was contracted into a single edge from node 1 to node 3
+    assert len(nodes_by_id) == 4
+    assert len(graph["edges"]) == 3
+
+
+def test_contract_network_filters_narrow_median_sliver_centroid():
+    pytest.importorskip("shapely")
+    from scripts.data_prep.contract_network import contract_network_planar_faces
+
+    # Build a 600m long x 15m wide median strip between two carriageways (~9000 m2 > 5000 m2)
+    # with a short 15m residential crossover inside it, PLUS a normal 150m x 150m residential block.
+    nodes = {
+        # Median strip (lon ~17.0000 to ~17.0085 -> ~600m, lat 51.00000 vs 51.000135 -> ~15m)
+        1: (17.00000, 51.00000),
+        2: (17.00400, 51.00000),
+        3: (17.00850, 51.00000),
+        4: (17.00850, 51.000135),
+        5: (17.00400, 51.000135),
+        6: (17.00000, 51.000135),
+        # Normal residential block to the north (150m x 150m)
+        7: (17.00000, 51.00150),
+        8: (17.00400, 51.00150),
+        9: (17.00200, 51.000135),
+        10: (17.00200, 51.00150),
+    }
+    ways = [
+        # Median strip boundary (dual carriageway)
+        {"id": 1, "name": "Dwupasmowa", "highway": "primary", "rank": 3, "oneway": "yes", "node_ids": [1, 2, 3], "coords": [nodes[1], nodes[2], nodes[3]]},
+        {"id": 2, "name": "Dwupasmowa", "highway": "primary", "rank": 3, "oneway": "yes", "node_ids": [4, 5, 6], "coords": [nodes[4], nodes[5], nodes[6]]},
+        {"id": 3, "name": "Poprzeczna W", "highway": "secondary", "rank": 4, "oneway": "no", "node_ids": [1, 6, 7], "coords": [nodes[1], nodes[6], nodes[7]]},
+        {"id": 4, "name": "Poprzeczna E", "highway": "secondary", "rank": 4, "oneway": "no", "node_ids": [3, 4], "coords": [nodes[3], nodes[4]]},
+        # Normal block boundary
+        {"id": 5, "name": "Północna", "highway": "secondary", "rank": 4, "oneway": "no", "node_ids": [7, 10, 8], "coords": [nodes[7], nodes[10], nodes[8]]},
+        {"id": 6, "name": "Wschodnia", "highway": "secondary", "rank": 4, "oneway": "no", "node_ids": [5, 8], "coords": [nodes[5], nodes[8]]},
+        # Short 15m crossover inside the median strip (should NOT create a centroid)
+        {"id": 7, "name": "Zawrotka", "highway": "residential", "rank": 6, "oneway": "yes", "node_ids": [2, 5], "coords": [nodes[2], nodes[5]]},
+        # Normal 150m residential street inside the normal block (SHOULD create 1 centroid)
+        {"id": 8, "name": "Osiedlowa", "highway": "residential", "rank": 6, "oneway": "no", "node_ids": [9, 10], "coords": [nodes[9], nodes[10]]},
+    ]
+
+    result = contract_network_planar_faces(
+        nodes=nodes,
+        ways=ways,
+        skeleton_cutoff="tertiary",
+        minor_cutoff="residential",
+        filter_lcc=False,
+    )
+    assert len(result["centroids"]) == 1
+    assert result["centroids"][0]["internal_road_length_m"] >= 100.0

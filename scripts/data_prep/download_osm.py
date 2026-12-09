@@ -36,7 +36,7 @@ GEOFABRIK_DOLNOSLASKIE_URL = (
 )
 
 # Wrocław Bounding Box (min_lon, min_lat, max_lon, max_lat)
-WROCLAW_BBOX = "16.80,51.02,17.18,51.21"
+WROCLAW_BBOX = "16.80,51.02,17.22,51.21"
 RAW_DATA_DIR = PROJECT_ROOT / "data" / "raw"
 
 

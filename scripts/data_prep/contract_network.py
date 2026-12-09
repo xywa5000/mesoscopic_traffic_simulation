@@ -499,6 +499,29 @@ def propagate_minor_signals_to_skeleton(
     return propagated
 
 
+def _polygon_effective_width_m(face) -> float:
+    """
+    Computes metric effective width (2 * area_m2 / perimeter_m) for a lon/lat Shapely polygon.
+    For a long narrow median strip of width W, this approximates W in meters.
+    """
+    lat_rad = math.radians(face.centroid.y)
+    m_per_deg_lon = 111320.0 * math.cos(lat_rad)
+    m_per_deg_lat = 111320.0
+    area_m2 = face.area * m_per_deg_lon * m_per_deg_lat
+
+    def _ring_len_m(coords) -> float:
+        pts = list(coords)
+        return sum(
+            math.hypot((pts[i + 1][0] - pts[i][0]) * m_per_deg_lon, (pts[i + 1][1] - pts[i][1]) * m_per_deg_lat)
+            for i in range(len(pts) - 1)
+        )
+
+    perim_m = _ring_len_m(face.exterior.coords) + sum(_ring_len_m(r.coords) for r in face.interiors)
+    if perim_m <= 1e-6:
+        return 0.0
+    return (2.0 * area_m2) / perim_m
+
+
 def contract_network_planar_faces(
     nodes: dict,
     ways: list,
@@ -507,6 +530,8 @@ def contract_network_planar_faces(
     cluster_radius_m: float = 45.0,
     entry_cluster_radius_m: float = 180.0,
     max_entry_border_dist_m: float = 1500.0,
+    min_face_width_m: float = 25.0,
+    min_internal_road_length_m: float = 60.0,
     filter_lcc: bool = True,
     traffic_signals: set = None,
     traffic_signal_directions: dict = None,
@@ -566,10 +591,17 @@ def contract_network_planar_faces(
     print(f"[+] Found {len(faces):,} planar faces (enclosed blocks) in the urban skeleton.")
 
     valid_faces = []
+    filtered_sliver_faces = 0
     for f in faces:
         if 0.0000005 < f.area < 0.05:  # ~5000 m2 up to ~50 km2 (excludes tiny median slivers)
+            if min_face_width_m > 0.0 and _polygon_effective_width_m(f) < min_face_width_m:
+                filtered_sliver_faces += 1
+                continue
             valid_faces.append(f)
-    print(f"[+] Retained {len(valid_faces):,} realistic urban block faces.")
+    print(
+        f"[+] Retained {len(valid_faces):,} realistic urban block faces "
+        f"(filtered {filtered_sliver_faces:,} narrow median/sliver faces < {min_face_width_m:.0f}m)."
+    )
 
     # 3. Spatial indexing of faces
     face_tree = STRtree(valid_faces)
@@ -615,6 +647,7 @@ def contract_network_planar_faces(
     retained_skeleton_nodes = {nid: nodes[nid] for nid in skeleton_node_ids if nid in nodes}
     internal_gateway_nodes = set()
     split_faces_count = 0
+    filtered_short_centroids = 0
 
     for face_idx, f_ways in face_minor_ways.items():
         face = valid_faces[face_idx]
@@ -709,16 +742,19 @@ def contract_network_planar_faces(
                     rep_point = face.representative_point()
                     c_lon, c_lat = rep_point.x, rep_point.y
 
-                centroid_idx = len(contracted_centroids) + 1
-                centroid_id = f"centroid_{centroid_idx}"
-                short_id = f"C{centroid_idx}"
-
                 total_len = sum(
                     haversine_distance(c[k][0], c[k][1], c[k + 1][0], c[k + 1][1])
                     for w in sc_ways
                     for c in [w["coords"]]
                     for k in range(len(c) - 1)
                 )
+                if total_len < min_internal_road_length_m:
+                    filtered_short_centroids += 1
+                    continue
+
+                centroid_idx = len(contracted_centroids) + 1
+                centroid_id = f"centroid_{centroid_idx}"
+                short_id = f"C{centroid_idx}"
 
                 seen_names = set()
                 gw_street_names = []
@@ -769,18 +805,21 @@ def contract_network_planar_faces(
             if not deduped_gateways:
                 continue
 
-            rep_point = face.representative_point()
-            c_lon, c_lat = rep_point.x, rep_point.y
-            centroid_idx = len(contracted_centroids) + 1
-            centroid_id = f"centroid_{centroid_idx}"
-            short_id = f"C{centroid_idx}"
-
             total_len = sum(
                 haversine_distance(c[k][0], c[k][1], c[k + 1][0], c[k + 1][1])
                 for w in f_ways
                 for c in [w["coords"]]
                 for k in range(len(c) - 1)
             )
+            if total_len < min_internal_road_length_m:
+                filtered_short_centroids += 1
+                continue
+
+            rep_point = face.representative_point()
+            c_lon, c_lat = rep_point.x, rep_point.y
+            centroid_idx = len(contracted_centroids) + 1
+            centroid_id = f"centroid_{centroid_idx}"
+            short_id = f"C{centroid_idx}"
 
             seen_names = set()
             gw_street_names = []
@@ -874,7 +913,8 @@ def contract_network_planar_faces(
                     for k in range(len(c) - 1)
                 )
                 interior_nodes = comp - skeleton_node_ids
-                if not interior_nodes and total_len < 60.0:
+                if total_len < min_internal_road_length_m or (not interior_nodes and total_len < 60.0):
+                    filtered_short_centroids += 1
                     continue  # Skip short median-crossing slivers between skeleton carriageways
 
                 contracted_centroids.append({
@@ -904,6 +944,9 @@ def contract_network_planar_faces(
                         "can_exit_block": gw_spec["can_exit_block"],
                         "coords": [(p_lon, p_lat), (gw_lon, gw_lat)],
                     })
+
+    if filtered_short_centroids > 0:
+        print(f"[-] Filtered {filtered_short_centroids:,} trivial centroids with < {min_internal_road_length_m:.0f}m of internal roads.")
 
     # 7. Identify External Map Entry Corridors (Wjazdy na mapę z zewnątrz)
     # Terminal endpoints (degree == 1 in the skeleton network) situated on or near the map boundary

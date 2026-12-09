@@ -119,6 +119,7 @@ Zamiast prostego usuwania ulic osiedlowych, algorytm agreguje kwartały/kieszeni
 * **Topologiczny podział wzdłuż rzek i barier wodnych (Podejście 2)**: Kwartały przecięte mostami (np. Odra, Oława, Widawa, Ślęza) są dzielone na niezależne pod-centroidy dla każdego brzegu, co uniemożliwia nierealistyczną „teleportację” pojazdów nad rzekami i odtwarza wąskie gardła na mostach.
 * **Analiza spójności (LCC)**: Automatyczne odrzucanie niespójnych wysp peryferyjnych (np. odciętych pętli pod autostradą A4).
 * **Filtr korytarzy wjazdowych z zewnątrz (`external_entries`)**: Wykrywanie rzeczywistych punktów wlotowych na obrzeżach obszaru symulacji z filtrem odległości od krawędzi BBoxa (`--max-entry-border-dist`, domyślnie 1500 m) odsiewającym ślepe zaułki wewnątrz miasta.
+* **Filtrowanie pasów rozdziału i artefaktów**: Odrzucanie wąskich poligonów między jezdniami (`min_face_width_m = 25 m`) oraz trywialnych przewiązek o zbyt krótkiej sieci wewnętrznej (`min_internal_road_length_m = 60 m`).
 
 ```bash
 # Uproszczenie sieci: szkielet do poziomu tertiary, zwijanie uliczek osiedlowych (residential)
@@ -133,8 +134,10 @@ Wynik:
 ### 5. Budowa grafu symulacyjnego dla C++ (Klasteryzacja skrzyżowań, wloty Część A/B)
 
 Dedykowany skrypt przekształca skontrahowaną sieć w pełny, skierowany graf symulacyjny dla silnika mezoskopowego:
-* **Klasteryzacja skrzyżowań (15–25 m)**: Łączenie mikrowęzłów i łącznic za wysepkami w obrębie tej samej sygnalizacji, z zachowaniem ścisłej separacji skrzyżowań wielopoziomowych (różne warstwy `layer` / wiadukty / tunele).
+* **Klasteryzacja skrzyżowań (domyślnie 35 m)**: Łączenie mikrowęzłów i łącznic za wysepkami w obrębie tej samej sygnalizacji, z zachowaniem ścisłej separacji skrzyżowań wielopoziomowych (różne warstwy `layer` / wiadukty / tunele).
+* **Scalanie równoległych wlotów / prawoskrętów (`merge_parallel_road_edges`)**: Łączenie osobnych jezdni prawoskrętów lub łącznic łączących tę samą parę węzłów `(X -> V)` z główną jezdnią, z sumowaniem pasów w `Part B` i zachowaniem kolejności `lane_turns` od lewej do prawej.
 * **Partycjonowanie krawędzi (Część A i B)**: Wydzielenie przelotowego odcinka dojazdowego (`Part A`) oraz wlotu / kieszeni skrętowej przed skrzyżowaniem (`Part B`: 50 m lub połowa odcinka) wraz z układem pasów i relacjami skrętu.
+* **Detekcja sygnalizacji świetlnej (`has_traffic_lights`)**: Dwuetapowe przypisywanie sygnalizacji z OSM do węzłów skrzyżowań (na podstawie węzłów w klastrze oraz sygnalizatorów na krawędziach dojazdowych w promieniu `signal_snap_radius_m`, domyślnie 45 m).
 * **Topologia kątowa**: Wyliczenie kolejności wlotów i wylotów wokół każdego wierzchołka zgodnie z ruchem wskazówek zegara (`topology_clockwise`).
 
 ```bash
@@ -158,7 +161,7 @@ python scripts/data_prep/generate_demand_template.py
 python scripts/data_prep/generate_demand_template.py --format yaml --preset-heuristic
 ```
 
-Pliki trafiają do `data/processed/traffic_generation_template.[json|yaml]`. Każdy węzeł źródłowy posiada etykietę `map_id` (`E1..E39` lub `C1..C436`) oraz `sim_node_id` odpowiadające grafowi symulacyjnemu.
+Pliki trafiają do `data/processed/traffic_generation_template.[json|yaml]`. Każdy węzeł źródłowy posiada etykietę `map_id` (`E1..En` lub `C1..Cm`) oraz `sim_node_id` odpowiadające grafowi symulacyjnemu.
 
 ### 7. Uruchamianie testów
 
