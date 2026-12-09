@@ -777,3 +777,49 @@ def test_parallel_right_turn_slip_lane_merges_into_main_approach():
     # Diverge node 2 was contracted into a single edge from node 1 to node 3
     assert len(nodes_by_id) == 4
     assert len(graph["edges"]) == 3
+
+
+def test_contract_network_filters_narrow_median_sliver_centroid():
+    pytest.importorskip("shapely")
+    from scripts.data_prep.contract_network import contract_network_planar_faces
+
+    # Build a 600m long x 15m wide median strip between two carriageways (~9000 m2 > 5000 m2)
+    # with a short 15m residential crossover inside it, PLUS a normal 150m x 150m residential block.
+    nodes = {
+        # Median strip (lon ~17.0000 to ~17.0085 -> ~600m, lat 51.00000 vs 51.000135 -> ~15m)
+        1: (17.00000, 51.00000),
+        2: (17.00400, 51.00000),
+        3: (17.00850, 51.00000),
+        4: (17.00850, 51.000135),
+        5: (17.00400, 51.000135),
+        6: (17.00000, 51.000135),
+        # Normal residential block to the north (150m x 150m)
+        7: (17.00000, 51.00150),
+        8: (17.00400, 51.00150),
+        9: (17.00200, 51.000135),
+        10: (17.00200, 51.00150),
+    }
+    ways = [
+        # Median strip boundary (dual carriageway)
+        {"id": 1, "name": "Dwupasmowa", "highway": "primary", "rank": 3, "oneway": "yes", "node_ids": [1, 2, 3], "coords": [nodes[1], nodes[2], nodes[3]]},
+        {"id": 2, "name": "Dwupasmowa", "highway": "primary", "rank": 3, "oneway": "yes", "node_ids": [4, 5, 6], "coords": [nodes[4], nodes[5], nodes[6]]},
+        {"id": 3, "name": "Poprzeczna W", "highway": "secondary", "rank": 4, "oneway": "no", "node_ids": [1, 6, 7], "coords": [nodes[1], nodes[6], nodes[7]]},
+        {"id": 4, "name": "Poprzeczna E", "highway": "secondary", "rank": 4, "oneway": "no", "node_ids": [3, 4], "coords": [nodes[3], nodes[4]]},
+        # Normal block boundary
+        {"id": 5, "name": "Północna", "highway": "secondary", "rank": 4, "oneway": "no", "node_ids": [7, 10, 8], "coords": [nodes[7], nodes[10], nodes[8]]},
+        {"id": 6, "name": "Wschodnia", "highway": "secondary", "rank": 4, "oneway": "no", "node_ids": [5, 8], "coords": [nodes[5], nodes[8]]},
+        # Short 15m crossover inside the median strip (should NOT create a centroid)
+        {"id": 7, "name": "Zawrotka", "highway": "residential", "rank": 6, "oneway": "yes", "node_ids": [2, 5], "coords": [nodes[2], nodes[5]]},
+        # Normal 150m residential street inside the normal block (SHOULD create 1 centroid)
+        {"id": 8, "name": "Osiedlowa", "highway": "residential", "rank": 6, "oneway": "no", "node_ids": [9, 10], "coords": [nodes[9], nodes[10]]},
+    ]
+
+    result = contract_network_planar_faces(
+        nodes=nodes,
+        ways=ways,
+        skeleton_cutoff="tertiary",
+        minor_cutoff="residential",
+        filter_lcc=False,
+    )
+    assert len(result["centroids"]) == 1
+    assert result["centroids"][0]["internal_road_length_m"] >= 100.0
