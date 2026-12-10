@@ -69,7 +69,7 @@ Loader sprawdza następujące niezmienniki i raportuje błędy/ostrzeżenia w lo
 ## 3. Wejście 2: Popyt i konfiguracja scenariusza
 
 ### 3.1. Plik popytu (`traffic_generation_template.[json|yaml]`)
-* Zawiera sekcje `external_entries` oraz `internal_centroids` z polami `sim_node_id`, `map_id`, `input_vehicles_per_hour` oraz metadanymi przestrzennymi (`coordinates`, `distance_from_rynek_km`, `internal_road_length_km`, `highway_type`).
+* Zawiera sekcje `external_entries` oraz `internal_centroids` z polami `sim_node_id`, `map_id`, `input_vehicles_per_hour` (generacja), `absorption_vehicles_per_hour` (absorpcja) oraz metadanymi przestrzennymi (`coordinates`, `distance_from_rynek_km`, `internal_road_length_km`, `highway_type`).
 * **Opcjonalne pole celu:** `target_weight` ($\ge 0$, domyślnie wyliczane z wielkości kwartału / klasy drogi lub przyjmowane jako `1.0` w razie braku), wykorzystywane przez model grawitacyjny lub ważony wybór celu.
 * **Opcjonalna sekcja `explicit_od_matrix`:** lista par `{source, target, vehicles_per_hour}` dla trybu jawnej macierzy OD.
 

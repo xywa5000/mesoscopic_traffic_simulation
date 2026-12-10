@@ -108,9 +108,13 @@ def get_compass_and_sector(lon: float, lat: float):
     return direction, district, round(dist_km, 1)
 
 
-def build_traffic_generation_template(network_data: dict, preset_heuristic: bool = False) -> dict:
+def build_traffic_generation_template(
+    network_data: dict,
+    preset_heuristic: bool = False,
+    absorption_ratio: float = 1.0,
+) -> dict:
     """
-    Builds structured traffic generation dictionary for all sources.
+    Builds structured traffic generation and absorption dictionary for all sources/targets.
     """
     ext_entries = network_data.get("external_entries", [])
     centroids = network_data.get("centroids", [])
@@ -159,6 +163,7 @@ def build_traffic_generation_template(network_data: dict, preset_heuristic: bool
 
         map_id = e.get("short_id", f"E{idx + 1}")
         sim_node_id = sim_node_lookup.get(map_id, f"ENTRY_{map_id}")
+        absorption_rate = round(default_rate * absorption_ratio, 1) if preset_heuristic else 0.0
         sources_ext.append({
             "id": e["id"],
             "map_id": map_id,
@@ -173,6 +178,8 @@ def build_traffic_generation_template(network_data: dict, preset_heuristic: bool
             "distance_from_rynek_km": dist_km,
             "coordinates": {"lon": round(lon, 5), "lat": round(lat, 5)},
             "input_vehicles_per_hour": default_rate,
+            "absorption_vehicles_per_hour": absorption_rate,
+            "target_weight": absorption_rate,
         })
 
     sources_centroids = []
@@ -202,6 +209,7 @@ def build_traffic_generation_template(network_data: dict, preset_heuristic: bool
 
         map_id = c.get("short_id", f"C{idx + 1}")
         sim_node_id = sim_node_lookup.get(map_id, f"CENTROID_{map_id}")
+        absorption_rate = round(default_rate * absorption_ratio, 1) if preset_heuristic else 0.0
         sources_centroids.append({
             "id": c["id"],
             "map_id": map_id,
@@ -217,16 +225,20 @@ def build_traffic_generation_template(network_data: dict, preset_heuristic: bool
             "outlets_gateway_count": gw_count,
             "coordinates": {"lon": round(lon, 5), "lat": round(lat, 5)},
             "input_vehicles_per_hour": default_rate,
+            "absorption_vehicles_per_hour": absorption_rate,
+            "target_weight": absorption_rate,
         })
 
     template = {
         "_description": (
-            "Konfiguracja natężenia ruchu źródłowego dla mezoskopowej symulacji Wrocławia. "
-            "Wpisz oczekiwane natężenie w polu 'input_vehicles_per_hour' dla każdego węzła źródłowego."
+            "Konfiguracja natężenia generacji i absorpcji ruchu dla mezoskopowej symulacji Wrocławia. "
+            "Pola: 'input_vehicles_per_hour' (generacja), 'absorption_vehicles_per_hour' (absorpcja) "
+            "oraz 'target_weight' (waga atrakcyjności celu dla modelu grawitacyjnego/ważonego)."
         ),
         "metadata": {
             "city": "Wrocław",
             "units": "vehicles_per_hour",
+            "absorption_ratio": absorption_ratio,
             "total_external_entries": len(sources_ext),
             "total_internal_centroids": len(sources_centroids),
             "total_traffic_sources": len(sources_ext) + len(sources_centroids),
@@ -265,6 +277,12 @@ def main():
         action="store_true",
         help="Pre-fill placeholder values using network hierarchy and residential street length heuristic."
     )
+    parser.add_argument(
+        "--absorption-ratio",
+        type=float,
+        default=1.0,
+        help="Proportionality factor for absorption relative to generation when --preset-heuristic is set (default: 1.0)."
+    )
 
     args = parser.parse_args()
 
@@ -278,7 +296,9 @@ def main():
         network_data = json.load(f)
 
     template = build_traffic_generation_template(
-        network_data, preset_heuristic=args.preset_heuristic
+        network_data,
+        preset_heuristic=args.preset_heuristic,
+        absorption_ratio=args.absorption_ratio,
     )
 
     # Determine default output
