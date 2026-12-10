@@ -1,8 +1,20 @@
-# Tests CMake configuration
-# You can integrate GoogleTest or Catch2 via FetchContent here:
-# include(FetchContent)
-# FetchContent_Declare(
-#   googletest
-#   URL https://github.com/google/googletest/archive/refs/tags/v1.14.0.zip
-# )
-# FetchContent_MakeAvailable(googletest)
+find_package(GTest REQUIRED)
+include(GoogleTest)
+
+file(GLOB_RECURSE TEST_SOURCES CONFIGURE_DEPENDS
+    "unit/*.cpp"
+    "integration/*.cpp"
+)
+
+add_executable(meso_tests ${TEST_SOURCES})
+
+target_link_libraries(meso_tests PRIVATE
+    meso_engine
+    GTest::gtest_main
+)
+
+target_compile_definitions(meso_tests PRIVATE
+    MESO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+gtest_discover_tests(meso_tests)
