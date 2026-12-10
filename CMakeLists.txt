@@ -12,28 +12,45 @@ else()
     add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
 
-# Include directories
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src)
+# External dependencies (Ubuntu system packages: nlohmann-json3-dev, libyaml-cpp-dev)
+find_package(nlohmann_json REQUIRED)
+find_package(yaml-cpp REQUIRED)
 
-# Core simulation engine files
-file(GLOB_RECURSE ENGINE_SOURCES 
+if(TARGET yaml-cpp::yaml-cpp)
+    set(MESO_YAML_CPP_TARGET yaml-cpp::yaml-cpp)
+else()
+    set(MESO_YAML_CPP_TARGET yaml-cpp)
+endif()
+
+# Core simulation engine sources
+file(GLOB_RECURSE ENGINE_SOURCES CONFIGURE_DEPENDS
     "src/core/*.cpp"
     "src/sim/*.cpp"
     "src/opt/*.cpp"
     "src/solvers/*.cpp"
 )
 
-# Simulation executable
-add_executable(meso_sim
-    src/main.cpp
-    ${ENGINE_SOURCES}
-)
+add_library(meso_engine STATIC ${ENGINE_SOURCES})
 
-target_include_directories(meso_sim PRIVATE
+target_include_directories(meso_engine PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-# Optional testing
+target_link_libraries(meso_engine PUBLIC
+    nlohmann_json::nlohmann_json
+    ${MESO_YAML_CPP_TARGET}
+)
+
+# Simulation executable
+add_executable(meso_sim
+    src/main.cpp
+)
+
+target_link_libraries(meso_sim PRIVATE
+    meso_engine
+)
+
+# Optional testing (libgtest-dev on Ubuntu)
 option(BUILD_TESTS "Build unit and integration tests" OFF)
 if(BUILD_TESTS)
     enable_testing()
