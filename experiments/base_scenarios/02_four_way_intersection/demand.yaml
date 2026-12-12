@@ -1,0 +1,38 @@
+metadata:
+  scenario: "02_four_way_intersection"
+  units: vehicles_per_hour
+
+external_entries: []
+
+internal_centroids:
+  - id: centroid_n
+    map_id: C1
+    sim_node_id: CENTROID_C1
+    distance_from_rynek_km: 1.0
+    input_vehicles_per_hour: 120.0
+    absorption_vehicles_per_hour: 120.0
+    target_weight: 100.0
+
+  - id: centroid_e
+    map_id: C2
+    sim_node_id: CENTROID_C2
+    distance_from_rynek_km: 1.0
+    input_vehicles_per_hour: 120.0
+    absorption_vehicles_per_hour: 120.0
+    target_weight: 100.0
+
+  - id: centroid_s
+    map_id: C3
+    sim_node_id: CENTROID_C3
+    distance_from_rynek_km: 1.0
+    input_vehicles_per_hour: 120.0
+    absorption_vehicles_per_hour: 120.0
+    target_weight: 100.0
+
+  - id: centroid_w
+    map_id: C4
+    sim_node_id: CENTROID_C4
+    distance_from_rynek_km: 1.0
+    input_vehicles_per_hour: 120.0
+    absorption_vehicles_per_hour: 120.0
+    target_weight: 100.0
