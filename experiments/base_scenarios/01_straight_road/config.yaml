@@ -1,0 +1,51 @@
+# Scenariusz bazowy 1: Prosta droga (1 zrodlo -> 1 cel)
+
+inputs:
+  network_path: "experiments/base_scenarios/01_straight_road/network.json"
+  demand_path: "experiments/base_scenarios/01_straight_road/demand.yaml"
+  closures: []
+
+simulation:
+  delta_t_sec: 1.0
+  duration_sec: 3600.0
+  warmup_sec: 0.0
+  seed: 42
+
+physics:
+  effective_vehicle_length_m: 7.0
+  min_lane_capacity: 1
+  default_saturation_flow_vph: 1800.0
+  accumulator_max_cap: 1.0
+  saturation_flow_by_highway:
+    primary: 1800.0
+
+demand_distribution:
+  mode: "uniform_reachable"
+
+demand_profile:
+  generation_mode: "poisson"
+  default_segments:
+    - t_start_sec: 0.0
+      t_end_sec: 3600.0
+      type: "constant"
+      value: 1.0
+
+routing:
+  algorithm: "dijkstra"
+  allow_centroid_transit: false
+
+intersections:
+  priority_major_ratio: 0.75
+  priority_history_window_n: 20
+  signals:
+    cycle_sec: 90.0
+    all_red_sec: 3.0
+    min_green_sec: 10.0
+
+output:
+  dir: "data/outputs/base_01_straight_road"
+  aggregation_interval_sec: 60.0
+  export_summary: true
+  export_edge_metrics: true
+  export_vehicle_events: true
+  include_move_events: true

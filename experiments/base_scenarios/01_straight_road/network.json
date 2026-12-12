@@ -1,0 +1,55 @@
+{
+  "metadata": {
+    "network_name": "base_01_straight_road"
+  },
+  "nodes": [
+    {
+      "id": "CENTROID_C1",
+      "map_id": "C1",
+      "type": "centroid",
+      "has_traffic_lights": false,
+      "layer": 0,
+      "coords": [17.0000, 51.1000],
+      "incoming_edge_ids": [],
+      "outgoing_edge_ids": ["EDGE_C1_C2"],
+      "topology_clockwise": ["EDGE_C1_C2"],
+      "_incident_bearings": {
+        "EDGE_C1_C2": 90.0
+      }
+    },
+    {
+      "id": "CENTROID_C2",
+      "map_id": "C2",
+      "type": "centroid",
+      "has_traffic_lights": false,
+      "layer": 0,
+      "coords": [17.0143, 51.1000],
+      "incoming_edge_ids": ["EDGE_C1_C2"],
+      "outgoing_edge_ids": [],
+      "topology_clockwise": ["EDGE_C1_C2"],
+      "_incident_bearings": {
+        "EDGE_C1_C2": 270.0
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "EDGE_C1_C2",
+      "from_node": "CENTROID_C1",
+      "to_node": "CENTROID_C2",
+      "name": "Prosty odcinek bazowy",
+      "highway": "primary",
+      "speed_limit_kmh": 50.0,
+      "total_length_m": 1000.0,
+      "part_a": {
+        "length_m": 950.0,
+        "lanes_count": 1
+      },
+      "part_b": {
+        "length_m": 50.0,
+        "lanes_count": 1,
+        "lane_turns": ["through"]
+      }
+    }
+  ]
+}
