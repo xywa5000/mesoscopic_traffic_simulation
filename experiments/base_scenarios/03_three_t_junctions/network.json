@@ -1,0 +1,252 @@
+{
+  "metadata": {
+    "network_name": "base_03_three_t_junctions"
+  },
+  "nodes": [
+    {
+      "id": "INT_1",
+      "type": "signalized_intersection",
+      "has_traffic_lights": true,
+      "layer": 0,
+      "coords": [17.0300, 51.1150],
+      "incoming_edge_ids": ["EDGE_C1_J1", "EDGE_J3_J1", "EDGE_J2_J1"],
+      "outgoing_edge_ids": ["EDGE_J1_C1", "EDGE_J1_J3", "EDGE_J1_J2"],
+      "topology_clockwise": [
+        "EDGE_J1_C1", "EDGE_C1_J1",
+        "EDGE_J1_J3", "EDGE_J3_J1",
+        "EDGE_J1_J2", "EDGE_J2_J1"
+      ],
+      "_incident_bearings": {
+        "EDGE_J1_C1": 0.0,
+        "EDGE_C1_J1": 0.0,
+        "EDGE_J1_J3": 145.0,
+        "EDGE_J3_J1": 145.0,
+        "EDGE_J1_J2": 215.0,
+        "EDGE_J2_J1": 215.0
+      }
+    },
+    {
+      "id": "INT_2",
+      "type": "priority_intersection",
+      "has_traffic_lights": false,
+      "layer": 0,
+      "coords": [17.0245, 51.1105],
+      "incoming_edge_ids": ["EDGE_J1_J2", "EDGE_J3_J2", "EDGE_C2_J2"],
+      "outgoing_edge_ids": ["EDGE_J2_J1", "EDGE_J2_J3", "EDGE_J2_C2"],
+      "topology_clockwise": [
+        "EDGE_J2_J1", "EDGE_J1_J2",
+        "EDGE_J2_J3", "EDGE_J3_J2",
+        "EDGE_J2_C2", "EDGE_C2_J2"
+      ],
+      "_incident_bearings": {
+        "EDGE_J2_J1": 35.0,
+        "EDGE_J1_J2": 35.0,
+        "EDGE_J2_J3": 90.0,
+        "EDGE_J3_J2": 90.0,
+        "EDGE_J2_C2": 215.0,
+        "EDGE_C2_J2": 215.0
+      }
+    },
+    {
+      "id": "INT_3",
+      "type": "priority_intersection",
+      "has_traffic_lights": false,
+      "layer": 0,
+      "coords": [17.0355, 51.1105],
+      "incoming_edge_ids": ["EDGE_C3_J3", "EDGE_J2_J3", "EDGE_J1_J3"],
+      "outgoing_edge_ids": ["EDGE_J3_C3", "EDGE_J3_J2", "EDGE_J3_J1"],
+      "topology_clockwise": [
+        "EDGE_J3_C3", "EDGE_C3_J3",
+        "EDGE_J3_J2", "EDGE_J2_J3",
+        "EDGE_J3_J1", "EDGE_J1_J3"
+      ],
+      "_incident_bearings": {
+        "EDGE_J3_C3": 145.0,
+        "EDGE_C3_J3": 145.0,
+        "EDGE_J3_J2": 270.0,
+        "EDGE_J2_J3": 270.0,
+        "EDGE_J3_J1": 325.0,
+        "EDGE_J1_J3": 325.0
+      }
+    },
+    {
+      "id": "CENTROID_C1",
+      "map_id": "C1",
+      "type": "centroid",
+      "has_traffic_lights": false,
+      "layer": 0,
+      "coords": [17.0300, 51.1195],
+      "incoming_edge_ids": ["EDGE_J1_C1"],
+      "outgoing_edge_ids": ["EDGE_C1_J1"],
+      "topology_clockwise": ["EDGE_C1_J1", "EDGE_J1_C1"],
+      "_incident_bearings": {
+        "EDGE_C1_J1": 180.0,
+        "EDGE_J1_C1": 180.0
+      }
+    },
+    {
+      "id": "CENTROID_C2",
+      "map_id": "C2",
+      "type": "centroid",
+      "has_traffic_lights": false,
+      "layer": 0,
+      "coords": [17.0200, 51.1065],
+      "incoming_edge_ids": ["EDGE_J2_C2"],
+      "outgoing_edge_ids": ["EDGE_C2_J2"],
+      "topology_clockwise": ["EDGE_C2_J2", "EDGE_J2_C2"],
+      "_incident_bearings": {
+        "EDGE_C2_J2": 35.0,
+        "EDGE_J2_C2": 35.0
+      }
+    },
+    {
+      "id": "CENTROID_C3",
+      "map_id": "C3",
+      "type": "centroid",
+      "has_traffic_lights": false,
+      "layer": 0,
+      "coords": [17.0400, 51.1065],
+      "incoming_edge_ids": ["EDGE_J3_C3"],
+      "outgoing_edge_ids": ["EDGE_C3_J3"],
+      "topology_clockwise": ["EDGE_C3_J3", "EDGE_J3_C3"],
+      "_incident_bearings": {
+        "EDGE_C3_J3": 325.0,
+        "EDGE_J3_C3": 325.0
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "EDGE_C1_J1",
+      "from_node": "CENTROID_C1",
+      "to_node": "INT_1",
+      "name": "Wlot C1 -> J1",
+      "highway": "primary",
+      "speed_limit_kmh": 50.0,
+      "total_length_m": 500.0,
+      "part_a": { "length_m": 450.0, "lanes_count": 2 },
+      "part_b": { "length_m": 50.0, "lanes_count": 2, "lane_turns": ["slight_left;left", "slight_right;right"] }
+    },
+    {
+      "id": "EDGE_J1_C1",
+      "from_node": "INT_1",
+      "to_node": "CENTROID_C1",
+      "name": "Wylot J1 -> C1",
+      "highway": "primary",
+      "speed_limit_kmh": 50.0,
+      "total_length_m": 500.0,
+      "part_a": { "length_m": 450.0, "lanes_count": 2 },
+      "part_b": { "length_m": 50.0, "lanes_count": 2, "lane_turns": ["through", "through"] }
+    },
+    {
+      "id": "EDGE_C2_J2",
+      "from_node": "CENTROID_C2",
+      "to_node": "INT_2",
+      "name": "Korytarz glowny C2 -> J2",
+      "highway": "primary",
+      "speed_limit_kmh": 50.0,
+      "total_length_m": 550.0,
+      "part_a": { "length_m": 500.0, "lanes_count": 2 },
+      "part_b": { "length_m": 50.0, "lanes_count": 2, "lane_turns": ["through", "slight_right;right"] }
+    },
+    {
+      "id": "EDGE_J2_C2",
+      "from_node": "INT_2",
+      "to_node": "CENTROID_C2",
+      "name": "Korytarz glowny J2 -> C2",
+      "highway": "primary",
+      "speed_limit_kmh": 50.0,
+      "total_length_m": 550.0,
+      "part_a": { "length_m": 500.0, "lanes_count": 2 },
+      "part_b": { "length_m": 50.0, "lanes_count": 2, "lane_turns": ["through", "through"] }
+    },
+    {
+      "id": "EDGE_C3_J3",
+      "from_node": "CENTROID_C3",
+      "to_node": "INT_3",
+      "name": "Korytarz glowny C3 -> J3",
+      "highway": "primary",
+      "speed_limit_kmh": 50.0,
+      "total_length_m": 550.0,
+      "part_a": { "length_m": 500.0, "lanes_count": 2 },
+      "part_b": { "length_m": 50.0, "lanes_count": 2, "lane_turns": ["slight_left;left", "through"] }
+    },
+    {
+      "id": "EDGE_J3_C3",
+      "from_node": "INT_3",
+      "to_node": "CENTROID_C3",
+      "name": "Korytarz glowny J3 -> C3",
+      "highway": "primary",
+      "speed_limit_kmh": 50.0,
+      "total_length_m": 550.0,
+      "part_a": { "length_m": 500.0, "lanes_count": 2 },
+      "part_b": { "length_m": 50.0, "lanes_count": 2, "lane_turns": ["through", "through"] }
+    },
+    {
+      "id": "EDGE_J2_J1",
+      "from_node": "INT_2",
+      "to_node": "INT_1",
+      "name": "Korytarz glowny J2 -> J1",
+      "highway": "primary",
+      "speed_limit_kmh": 50.0,
+      "total_length_m": 600.0,
+      "part_a": { "length_m": 550.0, "lanes_count": 2 },
+      "part_b": { "length_m": 50.0, "lanes_count": 2, "lane_turns": ["slight_left;left;through", "right"] }
+    },
+    {
+      "id": "EDGE_J1_J2",
+      "from_node": "INT_1",
+      "to_node": "INT_2",
+      "name": "Korytarz glowny J1 -> J2",
+      "highway": "primary",
+      "speed_limit_kmh": 50.0,
+      "total_length_m": 600.0,
+      "part_a": { "length_m": 550.0, "lanes_count": 2 },
+      "part_b": { "length_m": 50.0, "lanes_count": 2, "lane_turns": ["left", "through"] }
+    },
+    {
+      "id": "EDGE_J3_J1",
+      "from_node": "INT_3",
+      "to_node": "INT_1",
+      "name": "Korytarz glowny J3 -> J1",
+      "highway": "primary",
+      "speed_limit_kmh": 50.0,
+      "total_length_m": 600.0,
+      "part_a": { "length_m": 550.0, "lanes_count": 2 },
+      "part_b": { "length_m": 50.0, "lanes_count": 2, "lane_turns": ["left", "slight_right;right;through"] }
+    },
+    {
+      "id": "EDGE_J1_J3",
+      "from_node": "INT_1",
+      "to_node": "INT_3",
+      "name": "Korytarz glowny J1 -> J3",
+      "highway": "primary",
+      "speed_limit_kmh": 50.0,
+      "total_length_m": 600.0,
+      "part_a": { "length_m": 550.0, "lanes_count": 2 },
+      "part_b": { "length_m": 50.0, "lanes_count": 2, "lane_turns": ["through", "right"] }
+    },
+    {
+      "id": "EDGE_J2_J3",
+      "from_node": "INT_2",
+      "to_node": "INT_3",
+      "name": "Lacznik podporzadkowany J2 -> J3",
+      "highway": "tertiary",
+      "speed_limit_kmh": 40.0,
+      "total_length_m": 800.0,
+      "part_a": { "length_m": 750.0, "lanes_count": 1 },
+      "part_b": { "length_m": 50.0, "lanes_count": 1, "lane_turns": ["left;slight_right;right"] }
+    },
+    {
+      "id": "EDGE_J3_J2",
+      "from_node": "INT_3",
+      "to_node": "INT_2",
+      "name": "Lacznik podporzadkowany J3 -> J2",
+      "highway": "tertiary",
+      "speed_limit_kmh": 40.0,
+      "total_length_m": 800.0,
+      "part_a": { "length_m": 750.0, "lanes_count": 1 },
+      "part_b": { "length_m": 50.0, "lanes_count": 1, "lane_turns": ["slight_left;left;right"] }
+    }
+  ]
+}

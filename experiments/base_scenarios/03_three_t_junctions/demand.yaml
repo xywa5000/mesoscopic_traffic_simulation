@@ -1,0 +1,30 @@
+metadata:
+  scenario: "03_three_t_junctions"
+  units: vehicles_per_hour
+
+external_entries: []
+
+internal_centroids:
+  - id: centroid_1
+    map_id: C1
+    sim_node_id: CENTROID_C1
+    distance_from_rynek_km: 1.0
+    input_vehicles_per_hour: 120.0
+    absorption_vehicles_per_hour: 120.0
+    target_weight: 100.0
+
+  - id: centroid_2
+    map_id: C2
+    sim_node_id: CENTROID_C2
+    distance_from_rynek_km: 1.0
+    input_vehicles_per_hour: 120.0
+    absorption_vehicles_per_hour: 120.0
+    target_weight: 100.0
+
+  - id: centroid_3
+    map_id: C3
+    sim_node_id: CENTROID_C3
+    distance_from_rynek_km: 1.0
+    input_vehicles_per_hour: 120.0
+    absorption_vehicles_per_hour: 120.0
+    target_weight: 100.0
