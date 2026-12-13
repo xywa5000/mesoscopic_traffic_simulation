@@ -141,6 +141,7 @@ struct IntersectionsConfig {
 struct OutputConfig {
     std::string dir = "data/outputs";
     double aggregation_interval_sec = 60.0;
+    double edge_snapshot_interval_sec = 0.0;
     bool export_summary = true;
     bool export_edge_metrics = true;
     bool export_vehicle_events = true;

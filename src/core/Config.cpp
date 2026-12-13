@@ -336,6 +336,9 @@ void validate_scenario_config(const ScenarioConfig& cfg, bool check_input_files)
     if (!(cfg.output.aggregation_interval_sec > 0.0)) {
         throw std::runtime_error("output.aggregation_interval_sec must be > 0");
     }
+    if (!(cfg.output.edge_snapshot_interval_sec >= 0.0)) {
+        throw std::runtime_error("output.edge_snapshot_interval_sec must be >= 0");
+    }
 }
 
 ScenarioConfig load_scenario_config(const std::string& path) {
@@ -507,6 +510,8 @@ ScenarioConfig load_scenario_config(const std::string& path) {
         cfg.output.dir = get_or(j_out, "dir", cfg.output.dir);
         cfg.output.aggregation_interval_sec =
             get_or(j_out, "aggregation_interval_sec", cfg.output.aggregation_interval_sec);
+        cfg.output.edge_snapshot_interval_sec =
+            get_or(j_out, "edge_snapshot_interval_sec", cfg.output.edge_snapshot_interval_sec);
         cfg.output.export_summary = get_or(j_out, "export_summary", cfg.output.export_summary);
         cfg.output.export_edge_metrics =
             get_or(j_out, "export_edge_metrics", cfg.output.export_edge_metrics);
