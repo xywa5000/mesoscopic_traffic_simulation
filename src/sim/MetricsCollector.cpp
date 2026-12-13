@@ -11,13 +11,17 @@
 
 namespace meso {
 
-void MetricsCollector::init(std::size_t num_edges, const ScenarioConfig& config) {
+void MetricsCollector::init(const RoadNetwork& network, const ScenarioConfig& config) {
+    network_ = &network;
     config_ = config;
-    num_edges_ = num_edges;
+    num_edges_ = network.edges.size();
     current_bucket_idx_ = 0;
     current_bucket_samples_ = 0;
     current_edge_accums_.assign(num_edges_, ActiveEdgeAccum{});
     completed_buckets_.clear();
+    snapshot_buffer_.clear();
+    snapshot_file_initialized_ = false;
+    next_snapshot_sec_ = config_.simulation.warmup_sec;
     events_.clear();
 
     total_spawned_ = 0;
@@ -145,28 +149,154 @@ void MetricsCollector::flush_bucket(std::uint64_t bucket_idx) {
     current_bucket_samples_ = 0;
 }
 
-void MetricsCollector::sample_step(double t_sec, const SimulationState& state) {
-    if (!config_.output.export_edge_metrics) {
+void MetricsCollector::record_edge_snapshots(double t_sec, const SimulationState& state) {
+    if (network_ == nullptr) {
         return;
     }
-    const double interval = config_.output.aggregation_interval_sec;
-    const auto bucket_idx = static_cast<std::uint64_t>(std::floor(t_sec / interval + 1e-9));
-    while (current_bucket_idx_ < bucket_idx) {
-        flush_bucket(current_bucket_idx_);
-        ++current_bucket_idx_;
-    }
+
+    snapshot_buffer_.reserve(
+        std::min(snapshot_buffer_.size() + num_edges_,
+                 kEdgeSnapshotFlushThreshold + num_edges_));
 
     for (EdgeId eid = 0; eid < num_edges_; ++eid) {
-        current_edge_accums_[eid].sum_part_a_occ += state.edge_queues[eid].part_a_occupancy();
-        current_edge_accums_[eid].sum_part_b_occ += state.edge_queues[eid].part_b_occupancy();
+        const Edge& edge = network_->edges[eid];
+        const EdgeQueues& eq = state.edge_queues[eid];
+
+        std::uint32_t occ_a = 0;
+        std::uint32_t occ_b = 0;
+        double max_dwell = 0.0;
+
+        auto inspect_lanes = [&](const std::vector<LaneQueue>& lanes, std::uint32_t& occ_out) {
+            for (const LaneQueue& lq : lanes) {
+                occ_out += lq.size();
+                lq.for_each([&](const QueueEntry& entry) {
+                    const double dwell = t_sec - state.vehicles[entry.vehicle_slot].t_enter_edge;
+                    if (dwell > max_dwell) {
+                        max_dwell = dwell;
+                    }
+                });
+            }
+        };
+
+        inspect_lanes(eq.part_a, occ_a);
+        inspect_lanes(eq.part_b, occ_b);
+
+        const double t_free = edge.free_travel_time_sec();
+        const double travel_time = std::max(t_free, max_dwell);
+        const double length_m = (edge.total_length_m > 0.0)
+            ? edge.total_length_m
+            : (edge.part_a.length_m + edge.part_b.length_m);
+
+        double mean_speed_kmh = edge.speed_limit_kmh;
+        if (travel_time > t_free + 1e-12) {
+            mean_speed_kmh = (length_m > 0.0) ? ((length_m / travel_time) * 3.6) : 0.0;
+        }
+
+        EdgeSnapshot snap;
+        snap.timestamp_sec = t_sec;
+        snap.edge_id = eid;
+        snap.travel_time_sec = travel_time;
+        snap.free_travel_time_sec = t_free;
+        snap.mean_speed_kmh = mean_speed_kmh;
+        snap.free_speed_kmh = edge.speed_limit_kmh;
+        snap.part_a_occupancy = occ_a;
+        snap.part_b_occupancy = occ_b;
+        snapshot_buffer_.push_back(snap);
     }
-    ++current_bucket_samples_;
+
+    if (snapshot_buffer_.size() >= kEdgeSnapshotFlushThreshold) {
+        flush_snapshot_buffer_to_dir(*network_, config_.output.dir, true);
+    }
+}
+
+void MetricsCollector::flush_snapshot_buffer_to_dir(const RoadNetwork& network,
+                                                     const std::string& dir,
+                                                     bool clear_buffer) const {
+    const std::filesystem::path out_dir(dir);
+    std::filesystem::create_directories(out_dir);
+
+    const std::ios::openmode mode =
+        snapshot_file_initialized_ ? (std::ios::out | std::ios::app) : (std::ios::out | std::ios::trunc);
+    std::ofstream ofs(out_dir / "edge_snapshots.csv", mode);
+    if (!ofs) {
+        throw std::runtime_error("Cannot write edge_snapshots.csv to " + out_dir.string());
+    }
+
+    if (!snapshot_file_initialized_) {
+        ofs << "timestamp_sec,edge_id,part_a_occupancy,part_b_occupancy,"
+               "travel_time_sec,free_travel_time_sec,delay_sec,travel_time_ratio,"
+               "mean_speed_kmh,free_speed_kmh,speed_ratio\n";
+        if (clear_buffer) {
+            snapshot_file_initialized_ = true;
+        }
+    }
+
+    ofs << std::fixed << std::setprecision(4);
+    for (const auto& s : snapshot_buffer_) {
+        const double delay_sec = s.travel_time_sec - s.free_travel_time_sec;
+        const double tt_ratio = (s.free_travel_time_sec > 0.0)
+            ? (s.travel_time_sec / s.free_travel_time_sec)
+            : 1.0;
+        const double speed_ratio = (s.free_speed_kmh > 0.0)
+            ? (s.mean_speed_kmh / s.free_speed_kmh)
+            : 1.0;
+
+        ofs << s.timestamp_sec << ','
+            << network.edges[s.edge_id].ext_id << ','
+            << s.part_a_occupancy << ','
+            << s.part_b_occupancy << ','
+            << s.travel_time_sec << ','
+            << s.free_travel_time_sec << ','
+            << delay_sec << ','
+            << tt_ratio << ','
+            << s.mean_speed_kmh << ','
+            << s.free_speed_kmh << ','
+            << speed_ratio << '\n';
+    }
+
+    if (clear_buffer) {
+        snapshot_buffer_.clear();
+    }
+}
+
+void MetricsCollector::sample_step(double t_sec, const SimulationState& state) {
+    if (config_.output.export_edge_metrics) {
+        const double interval = config_.output.aggregation_interval_sec;
+        const auto bucket_idx = static_cast<std::uint64_t>(std::floor(t_sec / interval + 1e-9));
+        while (current_bucket_idx_ < bucket_idx) {
+            flush_bucket(current_bucket_idx_);
+            ++current_bucket_idx_;
+        }
+
+        for (EdgeId eid = 0; eid < num_edges_; ++eid) {
+            current_edge_accums_[eid].sum_part_a_occ += state.edge_queues[eid].part_a_occupancy();
+            current_edge_accums_[eid].sum_part_b_occ += state.edge_queues[eid].part_b_occupancy();
+        }
+        ++current_bucket_samples_;
+    }
+
+    const double snap_interval = config_.output.edge_snapshot_interval_sec;
+    if (snap_interval > 0.0 && t_sec + 1e-9 >= next_snapshot_sec_) {
+        record_edge_snapshots(t_sec, state);
+        while (next_snapshot_sec_ <= t_sec + 1e-9) {
+            next_snapshot_sec_ += snap_interval;
+        }
+    }
 }
 
 void MetricsCollector::finalize(const SimulationState& state) {
-    (void)state;
     if (config_.output.export_edge_metrics && current_bucket_samples_ > 0) {
         flush_bucket(current_bucket_idx_);
+    }
+
+    const double snap_interval = config_.output.edge_snapshot_interval_sec;
+    if (snap_interval > 0.0 &&
+        state.t_current + 1e-9 >= next_snapshot_sec_ &&
+        state.t_current <= config_.simulation.duration_sec + 1e-9) {
+        record_edge_snapshots(state.t_current, state);
+        while (next_snapshot_sec_ <= state.t_current + 1e-9) {
+            next_snapshot_sec_ += snap_interval;
+        }
     }
 }
 
@@ -250,6 +380,16 @@ void MetricsCollector::export_outputs(const RoadNetwork& network,
                 << b.mean_part_a_occupancy << ','
                 << b.mean_part_b_occupancy << ','
                 << b.mean_travel_time_sec << '\n';
+        }
+    }
+
+    if (config.output.edge_snapshot_interval_sec > 0.0) {
+        const bool was_streamed = snapshot_file_initialized_;
+        if (!was_streamed || !snapshot_buffer_.empty()) {
+            flush_snapshot_buffer_to_dir(network, config.output.dir, was_streamed);
+        }
+        if (was_streamed) {
+            snapshot_buffer_.shrink_to_fit();
         }
     }
 

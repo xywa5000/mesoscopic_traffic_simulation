@@ -82,7 +82,7 @@ Simulator::Simulator(const RoadNetwork& network,
       router_(std::move(router)),
       rng_(config_.simulation.seed) {
     state_.init(network_, static_cast<std::size_t>(config_.intersections.priority_history_window_n));
-    metrics_.init(network_.edges.size(), config_);
+    metrics_.init(network_, config_);
 }
 
 bool Simulator::inject_vehicle(NodeId source, NodeId target) {

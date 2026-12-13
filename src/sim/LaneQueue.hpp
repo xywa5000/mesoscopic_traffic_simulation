@@ -40,6 +40,14 @@ public:
 
     const QueueEntry& front() const noexcept { return buf_[head_]; }
 
+    template <typename Fn>
+    void for_each(Fn&& fn) const {
+        for (std::uint32_t i = 0; i < count_; ++i) {
+            const std::uint32_t idx = (head_ + i) % capacity_;
+            fn(buf_[idx]);
+        }
+    }
+
     bool front_ready(double t_current) const noexcept {
         return count_ > 0 && buf_[head_].t_ready <= t_current + 1e-9;
     }

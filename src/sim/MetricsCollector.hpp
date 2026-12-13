@@ -44,6 +44,17 @@ struct EdgeBucketStats {
     double mean_travel_time_sec = 0.0;
 };
 
+struct EdgeSnapshot {
+    double timestamp_sec = 0.0;
+    EdgeId edge_id = INVALID_EDGE_ID;
+    double travel_time_sec = 0.0;
+    double free_travel_time_sec = 0.0;
+    double mean_speed_kmh = 0.0;
+    double free_speed_kmh = 0.0;
+    std::uint32_t part_a_occupancy = 0;
+    std::uint32_t part_b_occupancy = 0;
+};
+
 struct SimulationSummary {
     std::uint64_t total_spawned = 0;
     std::uint64_t total_arrived = 0;
@@ -60,7 +71,9 @@ struct SimulationSummary {
 
 class MetricsCollector {
 public:
-    void init(std::size_t num_edges, const ScenarioConfig& config);
+    static constexpr std::size_t kEdgeSnapshotFlushThreshold = 250000;
+
+    void init(const RoadNetwork& network, const ScenarioConfig& config);
 
     void record_spawn(double t_sec,
                       VehicleId vehicle_id,
@@ -94,6 +107,7 @@ public:
     SimulationSummary compute_summary(const SimulationState& state) const noexcept;
 
     const std::vector<EdgeBucketStats>& edge_buckets() const noexcept { return completed_buckets_; }
+    const std::vector<EdgeSnapshot>& edge_snapshots() const noexcept { return snapshot_buffer_; }
     const std::vector<VehicleEvent>& events() const noexcept { return events_; }
 
     void export_outputs(const RoadNetwork& network,
@@ -110,13 +124,21 @@ private:
     };
 
     void flush_bucket(std::uint64_t bucket_idx);
+    void record_edge_snapshots(double t_sec, const SimulationState& state);
+    void flush_snapshot_buffer_to_dir(const RoadNetwork& network,
+                                      const std::string& dir,
+                                      bool clear_buffer) const;
 
+    const RoadNetwork* network_ = nullptr;
     ScenarioConfig config_;
     std::size_t num_edges_ = 0;
     std::uint64_t current_bucket_idx_ = 0;
     std::uint64_t current_bucket_samples_ = 0;
     std::vector<ActiveEdgeAccum> current_edge_accums_;
     std::vector<EdgeBucketStats> completed_buckets_;
+    mutable std::vector<EdgeSnapshot> snapshot_buffer_;
+    mutable bool snapshot_file_initialized_ = false;
+    double next_snapshot_sec_ = 0.0;
     std::vector<VehicleEvent> events_;
 
     std::uint64_t total_spawned_ = 0;
