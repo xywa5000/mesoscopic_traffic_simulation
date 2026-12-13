@@ -74,6 +74,7 @@ intersections:
 output:
   dir: "data/outputs/baseline_run"
   aggregation_interval_sec: 60.0    # interwał agregacji natężeń na krawędziach [s]
+  edge_snapshot_interval_sec: 0.0   # interwał zrzutu stanu każdej krawędzi [s] (0 = wyłączone)
   export_summary: true
   export_edge_metrics: true
   export_vehicle_events: true

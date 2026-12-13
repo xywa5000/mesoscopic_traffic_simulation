@@ -111,6 +111,7 @@ Silnik przyjmuje ścieżkę do pliku konfiguracyjnego jako argument CLI (`meso_s
 | `intersections.signals.min_green_sec` | `double` | `10.0` | $\text{s},\ > 0$ | Minimalny czas zielonego dla fazy. |
 | `output.dir` | `string` | `"data/outputs"` | ścieżka | Katalog zapisu plików wynikowych. |
 | `output.aggregation_interval_sec` | `double` | `60.0` | $\text{s},\ > 0$ | Okno czasowe agregacji natężeń w `edge_metrics.csv`. |
+| `output.edge_snapshot_interval_sec` | `double` | `0.0` | $\text{s},\ \ge 0$ | Interwał zrzutu chwilowego stanu każdej krawędzi do `edge_snapshots.csv` (`0.0` = wyłączone; pierwszy zrzut w `t = warmup_sec`). |
 | `output.export_summary` | `bool` | `true` | `bool` | Zapis `summary.json`. |
 | `output.export_edge_metrics` | `bool` | `true` | `bool` | Zapis `edge_metrics.csv`. |
 | `output.export_vehicle_events` | `bool` | `true` | `bool` | Zapis zdarzeń pojazdów (`SPAWN`, `MOVE`, `ARRIVAL`). |
@@ -150,3 +151,6 @@ Każde uruchomienie silnika zapisuje zestaw plików wynikowych:
    * `ARRIVAL` (`timestamp`, `vehicle_id`, `source`, `target`, `t_spawn`, `t_real`, `t_theoretical`).
 3. **Natężenia ruchu na krawędziach (`edge_metrics.csv`):**
    * Wiersze per `(timestamp_bucket, edge_id)`: liczba pojazdów, które opuściły krawędź w danym oknie (natężenie chwilowe / przeliczone na poj./h), średnia zajętość `Part A` i `Part B`, średni czas przejazdu krawędzi.
+4. **Zrzuty stanu wszystkich krawędzi (`edge_snapshots.csv`, gdy `output.edge_snapshot_interval_sec > 0`):**
+   * Wiersze dla **każdej** krawędzi w grafie co zadany interwał od `t = warmup_sec`: `timestamp_sec`, `edge_id`, `part_a_occupancy`, `part_b_occupancy`, chwilowy czas przejazdu `travel_time_sec` ($\max(T_{\text{free}}, \max_{\text{veh}}(t - t_{\text{enter\_edge}}))$), teoretyczny czas swobodny `free_travel_time_sec`, `delay_sec`, `travel_time_ratio`, średnia prędkość `mean_speed_kmh`, teoretyczna prędkość swobodna `free_speed_kmh` oraz `speed_ratio`.
+   * Bufor zrzutów jest okresowo zrzucany do pliku w trakcie symulacji po przekroczeniu stałego progu w pamięci (`250 000` rekordów), a pozostała końcówka jest dopisywana przy eksporcie wyników.
