@@ -5,6 +5,9 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -492,6 +495,248 @@ TEST(SimulatorTest, MergeDivergeAllowsSymmetricUnblockedFlow) {
     const auto sum = sim.run();
     assert_invariants(loaded.network, sim);
     EXPECT_EQ(sum.total_arrived, 20U);
+}
+
+TEST(SimulatorTest, EdgeSnapshotsDisabledWhenIntervalIsZero) {
+    nlohmann::json net_json = {
+        {"nodes", {
+            {{"id", "C1"}, {"type", "centroid"}, {"has_traffic_lights", false},
+             {"incoming_edge_ids", nlohmann::json::array()}, {"outgoing_edge_ids", {"E1"}},
+             {"topology_clockwise", {"E1"}}, {"_incident_bearings", {{"E1", 90.0}}}},
+            {{"id", "C2"}, {"type", "centroid"}, {"has_traffic_lights", false},
+             {"incoming_edge_ids", {"E1"}}, {"outgoing_edge_ids", nlohmann::json::array()},
+             {"topology_clockwise", {"E1"}}, {"_incident_bearings", {{"E1", 270.0}}}}
+        }},
+        {"edges", {
+            {{"id", "E1"}, {"from_node", "C1"}, {"to_node", "C2"}, {"highway", "primary"},
+             {"speed_limit_kmh", 36.0}, {"total_length_m", 500.0},
+             {"part_a", {{"length_m", 450.0}, {"lanes_count", 1}}},
+             {"part_b", {{"length_m", 50.0}, {"lanes_count", 1}, {"lane_turns", {"through"}}}}}
+        }}
+    };
+
+    const auto tmp_out =
+        std::filesystem::temp_directory_path() / "meso_unit_snapshots_disabled";
+    std::filesystem::remove_all(tmp_out);
+
+    auto cfg = make_base_sim_config(40.0, 1.0);
+    cfg.output.dir = tmp_out.string();
+    cfg.output.edge_snapshot_interval_sec = 0.0;
+
+    const auto loaded = meso::NetworkLoader::load_from_json(net_json, cfg.physics);
+    const auto plans = meso::SignalPlanner::plan_all(loaded.network, cfg.intersections.signals);
+    meso::Simulator sim(loaded.network, plans, cfg, meso::DemandGenerator(loaded.network, cfg, {}),
+                        meso::create_router(loaded.network, meso::RoutingAlgorithm::Dijkstra));
+
+    sim.run();
+    EXPECT_TRUE(sim.metrics().edge_snapshots().empty());
+    sim.metrics().export_outputs(loaded.network, cfg, sim.state(), sim.last_cpu_time_sec());
+    EXPECT_FALSE(std::filesystem::exists(tmp_out / "edge_snapshots.csv"));
+
+    std::filesystem::remove_all(tmp_out);
+}
+
+TEST(SimulatorTest, EdgeSnapshotsStartAtWarmupAndReflectVariantAQueueDelay) {
+    // Two-edge corridor: E1 (500m, 36 km/h -> 50s free) -> signalized S1 -> E2 (100m, 36 km/h -> 10s free),
+    // plus an empty side edge E_EMPTY (200m, 72 km/h -> 10s free).
+    // A cross street E_CROSS forces S1 to give red phases to E1.
+    nlohmann::json net_json = {
+        {"nodes", {
+            {{"id", "C1"}, {"type", "centroid"}, {"has_traffic_lights", false},
+             {"incoming_edge_ids", nlohmann::json::array()}, {"outgoing_edge_ids", {"E1"}},
+             {"topology_clockwise", {"E1"}}, {"_incident_bearings", {{"E1", 90.0}}}},
+            {{"id", "C_SIDE"}, {"type", "centroid"}, {"has_traffic_lights", false},
+             {"incoming_edge_ids", nlohmann::json::array()}, {"outgoing_edge_ids", {"E_CROSS"}},
+             {"topology_clockwise", {"E_CROSS"}}, {"_incident_bearings", {{"E_CROSS", 0.0}}}},
+            {{"id", "S1"}, {"type", "signalized_intersection"}, {"has_traffic_lights", true},
+             {"incoming_edge_ids", {"E1", "E_CROSS"}}, {"outgoing_edge_ids", {"E2"}},
+             {"topology_clockwise", {"E_CROSS", "E2", "E1"}},
+             {"_incident_bearings", {{"E1", 270.0}, {"E_CROSS", 180.0}, {"E2", 90.0}}}},
+            {{"id", "C2"}, {"type", "centroid"}, {"has_traffic_lights", false},
+             {"incoming_edge_ids", {"E2", "E_EMPTY"}}, {"outgoing_edge_ids", nlohmann::json::array()},
+             {"topology_clockwise", {"E2", "E_EMPTY"}},
+             {"_incident_bearings", {{"E2", 270.0}, {"E_EMPTY", 180.0}}}},
+            {{"id", "C_EMPTY"}, {"type", "centroid"}, {"has_traffic_lights", false},
+             {"incoming_edge_ids", nlohmann::json::array()}, {"outgoing_edge_ids", {"E_EMPTY"}},
+             {"topology_clockwise", {"E_EMPTY"}}, {"_incident_bearings", {{"E_EMPTY", 0.0}}}}
+        }},
+        {"edges", {
+            {{"id", "E1"}, {"from_node", "C1"}, {"to_node", "S1"}, {"highway", "primary"},
+             {"speed_limit_kmh", 36.0}, {"total_length_m", 500.0},
+             {"part_a", {{"length_m", 450.0}, {"lanes_count", 1}}},
+             {"part_b", {{"length_m", 50.0}, {"lanes_count", 1}, {"lane_turns", {"through"}}}}},
+            {{"id", "E_CROSS"}, {"from_node", "C_SIDE"}, {"to_node", "S1"}, {"highway", "secondary"},
+             {"speed_limit_kmh", 36.0}, {"total_length_m", 100.0},
+             {"part_a", {{"length_m", 50.0}, {"lanes_count", 1}}},
+             {"part_b", {{"length_m", 50.0}, {"lanes_count", 1}, {"lane_turns", {"right"}}}}},
+            {{"id", "E2"}, {"from_node", "S1"}, {"to_node", "C2"}, {"highway", "primary"},
+             {"speed_limit_kmh", 36.0}, {"total_length_m", 100.0},
+             {"part_a", {{"length_m", 50.0}, {"lanes_count", 1}}},
+             {"part_b", {{"length_m", 50.0}, {"lanes_count", 1}, {"lane_turns", {"through"}}}}},
+            {{"id", "E_EMPTY"}, {"from_node", "C_EMPTY"}, {"to_node", "C2"}, {"highway", "primary"},
+             {"speed_limit_kmh", 72.0}, {"total_length_m", 200.0},
+             {"part_a", {{"length_m", 150.0}, {"lanes_count", 1}}},
+             {"part_b", {{"length_m", 50.0}, {"lanes_count", 1}, {"lane_turns", {"through"}}}}}
+        }}
+    };
+
+    const auto tmp_out =
+        std::filesystem::temp_directory_path() / "meso_unit_snapshots_variant_a";
+    std::filesystem::remove_all(tmp_out);
+
+    auto cfg = make_base_sim_config(100.0, 1.0);
+    cfg.simulation.warmup_sec = 20.0;
+    cfg.intersections.signals.cycle_sec = 100.0;
+    cfg.intersections.signals.all_red_sec = 0.0;
+    cfg.intersections.signals.min_green_sec = 20.0;
+    cfg.output.dir = tmp_out.string();
+    cfg.output.edge_snapshot_interval_sec = 20.0;
+    cfg.demand_profile.default_segments[0].t_end_sec = 100.0;
+
+    const auto loaded = meso::NetworkLoader::load_from_json(net_json, cfg.physics);
+    const auto plans = meso::SignalPlanner::plan_all(loaded.network, cfg.intersections.signals);
+    const meso::NodeSignalPlan* s1_plan = plans.get_plan(*loaded.network.find_node("S1"));
+    ASSERT_NE(s1_plan, nullptr);
+
+    const meso::EdgeId e1_id = *loaded.network.find_edge("E1");
+    const meso::EdgeId e2_id = *loaded.network.find_edge("E2");
+    const meso::EdgeId e_empty_id = *loaded.network.find_edge("E_EMPTY");
+
+    // Pick injection time so the vehicle arrives at S1 during red on E1->E2.
+    double inject_t = 0.0;
+    while (inject_t < 60.0 && s1_plan->is_green(e1_id, e2_id, inject_t + 50.0)) {
+        inject_t += 1.0;
+    }
+    ASSERT_FALSE(s1_plan->is_green(e1_id, e2_id, inject_t + 50.0));
+
+    meso::Simulator sim(loaded.network, plans, cfg, meso::DemandGenerator(loaded.network, cfg, {}),
+                        meso::create_router(loaded.network, meso::RoutingAlgorithm::Dijkstra));
+
+    const auto c1 = *loaded.network.find_node("C1");
+    const auto c2 = *loaded.network.find_node("C2");
+    bool injected = false;
+    while (sim.state().t_current < 100.0 - 1e-9) {
+        if (!injected && std::abs(sim.state().t_current - inject_t) < 1e-9) {
+            ASSERT_TRUE(sim.inject_vehicle(c1, c2));
+            injected = true;
+        }
+        sim.step(1.0);
+    }
+    // Check run-style finalization at t=100.0 via full run below, or test directly with run()
+    // Re-run cleanly via Simulator::run by stepping until inject_t or checking snapshots at t = 20, 40, 60, 80.
+    // Let's also verify a red-blocked snapshot at the first snapshot after inject_t + 50.
+    const auto& snaps = sim.metrics().edge_snapshots();
+    ASSERT_FALSE(snaps.empty());
+
+    // First snapshot must be at t == warmup_sec (20.0), and every snapshot covers all 4 edges.
+    EXPECT_DOUBLE_EQ(snaps.front().timestamp_sec, 20.0);
+    std::size_t empty_edge_count = 0;
+    bool saw_delayed_e1 = false;
+    for (const auto& s : snaps) {
+        EXPECT_GE(s.timestamp_sec, 20.0 - 1e-9);
+        if (s.edge_id == e_empty_id) {
+            ++empty_edge_count;
+            EXPECT_EQ(s.part_a_occupancy, 0U);
+            EXPECT_EQ(s.part_b_occupancy, 0U);
+            EXPECT_DOUBLE_EQ(s.travel_time_sec, 10.0);
+            EXPECT_DOUBLE_EQ(s.free_travel_time_sec, 10.0);
+            EXPECT_DOUBLE_EQ(s.mean_speed_kmh, 72.0);
+            EXPECT_DOUBLE_EQ(s.free_speed_kmh, 72.0);
+        } else if (s.edge_id == e1_id && s.travel_time_sec > s.free_travel_time_sec + 1e-9) {
+            saw_delayed_e1 = true;
+            EXPECT_EQ(s.free_travel_time_sec, 50.0);
+            EXPECT_NEAR(s.mean_speed_kmh, (500.0 / s.travel_time_sec) * 3.6, 1e-9);
+            EXPECT_LT(s.mean_speed_kmh, s.free_speed_kmh);
+        }
+    }
+    EXPECT_EQ(empty_edge_count, 4U);  // t = 20, 40, 60, 80 (step loop ends at 99)
+    EXPECT_TRUE(saw_delayed_e1);
+
+    sim.metrics().export_outputs(loaded.network, cfg, sim.state(), sim.last_cpu_time_sec());
+    const auto csv_path = tmp_out / "edge_snapshots.csv";
+    ASSERT_TRUE(std::filesystem::exists(csv_path));
+    std::ifstream ifs(csv_path);
+    std::string header;
+    ASSERT_TRUE(std::getline(ifs, header));
+    EXPECT_EQ(header,
+              "timestamp_sec,edge_id,part_a_occupancy,part_b_occupancy,"
+              "travel_time_sec,free_travel_time_sec,delay_sec,travel_time_ratio,"
+              "mean_speed_kmh,free_speed_kmh,speed_ratio");
+    std::size_t line_count = 0;
+    std::string row;
+    while (std::getline(ifs, row)) {
+        ++line_count;
+    }
+    EXPECT_EQ(line_count, 4U * loaded.network.edges.size());
+
+    std::filesystem::remove_all(tmp_out);
+}
+
+TEST(SimulatorTest, EdgeSnapshotsFlushToDiskWhenBufferExceedsThreshold) {
+    // 500 disconnected single-edge corridors: 500 edges total.
+    nlohmann::json nodes_arr = nlohmann::json::array();
+    nlohmann::json edges_arr = nlohmann::json::array();
+    for (int i = 0; i < 500; ++i) {
+        const std::string src = "C_SRC_" + std::to_string(i);
+        const std::string dst = "C_DST_" + std::to_string(i);
+        const std::string eid = "E_" + std::to_string(i);
+        nodes_arr.push_back({
+            {"id", src}, {"type", "centroid"}, {"has_traffic_lights", false},
+            {"incoming_edge_ids", nlohmann::json::array()}, {"outgoing_edge_ids", {eid}},
+            {"topology_clockwise", {eid}}, {"_incident_bearings", {{eid, 90.0}}}
+        });
+        nodes_arr.push_back({
+            {"id", dst}, {"type", "centroid"}, {"has_traffic_lights", false},
+            {"incoming_edge_ids", {eid}}, {"outgoing_edge_ids", nlohmann::json::array()},
+            {"topology_clockwise", {eid}}, {"_incident_bearings", {{eid, 270.0}}}
+        });
+        edges_arr.push_back({
+            {"id", eid}, {"from_node", src}, {"to_node", dst}, {"highway", "primary"},
+            {"speed_limit_kmh", 50.0}, {"total_length_m", 100.0},
+            {"part_a", {{"length_m", 50.0}, {"lanes_count", 1}}},
+            {"part_b", {{"length_m", 50.0}, {"lanes_count", 1}, {"lane_turns", {"through"}}}}
+        });
+    }
+    nlohmann::json net_json = {{"nodes", nodes_arr}, {"edges", edges_arr}};
+
+    const auto tmp_out =
+        std::filesystem::temp_directory_path() / "meso_unit_snapshots_flush";
+    std::filesystem::remove_all(tmp_out);
+
+    // 520s duration, warmup 0s, interval 1s -> snapshots at t = 0..520 (521 * 500 = 260,500 > 250,000).
+    auto cfg = make_base_sim_config(520.0, 1.0);
+    cfg.output.dir = tmp_out.string();
+    cfg.output.edge_snapshot_interval_sec = 1.0;
+    cfg.output.export_summary = false;
+    cfg.output.export_edge_metrics = false;
+    cfg.output.export_vehicle_events = false;
+
+    const auto loaded = meso::NetworkLoader::load_from_json(net_json, cfg.physics);
+    const auto plans = meso::SignalPlanner::plan_all(loaded.network, cfg.intersections.signals);
+    meso::Simulator sim(loaded.network, plans, cfg, meso::DemandGenerator(loaded.network, cfg, {}),
+                        meso::create_router(loaded.network, meso::RoutingAlgorithm::Dijkstra));
+
+    sim.run();
+
+    // Buffer should already have been flushed mid-simulation and cleared.
+    const auto csv_path = tmp_out / "edge_snapshots.csv";
+    ASSERT_TRUE(std::filesystem::exists(csv_path));
+    EXPECT_LT(sim.metrics().edge_snapshots().size(),
+              meso::MetricsCollector::kEdgeSnapshotFlushThreshold);
+
+    sim.metrics().export_outputs(loaded.network, cfg, sim.state(), sim.last_cpu_time_sec());
+    EXPECT_TRUE(sim.metrics().edge_snapshots().empty());
+
+    std::ifstream ifs(csv_path);
+    std::string line;
+    std::size_t total_lines = 0;
+    while (std::getline(ifs, line)) {
+        ++total_lines;
+    }
+    // 1 header + 521 timestamps (0..520 inclusive) * 500 edges
+    EXPECT_EQ(total_lines, 1U + 521U * 500U);
+
+    std::filesystem::remove_all(tmp_out);
 }
 
 }  // namespace

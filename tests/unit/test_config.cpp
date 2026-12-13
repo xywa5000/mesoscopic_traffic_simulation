@@ -42,6 +42,8 @@ TEST(ConfigTest, LoadsDefaultConfigYaml) {
     EXPECT_DOUBLE_EQ(cfg.intersections.priority_major_ratio, 0.75);
     EXPECT_EQ(cfg.intersections.priority_history_window_n, 20);
     EXPECT_DOUBLE_EQ(cfg.intersections.signals.cycle_sec, 90.0);
+
+    EXPECT_DOUBLE_EQ(cfg.output.edge_snapshot_interval_sec, 0.0);
 }
 
 TEST(ConfigTest, RejectsInvalidValidationRules) {
@@ -68,6 +70,14 @@ TEST(ConfigTest, RejectsInvalidValidationRules) {
     auto bad_centroid = cfg;
     bad_centroid.routing.allow_centroid_transit = true;
     EXPECT_THROW(meso::validate_scenario_config(bad_centroid, false), std::runtime_error);
+
+    auto good_snapshot = cfg;
+    good_snapshot.output.edge_snapshot_interval_sec = 15.0;
+    EXPECT_NO_THROW(meso::validate_scenario_config(good_snapshot, false));
+
+    auto bad_snapshot = cfg;
+    bad_snapshot.output.edge_snapshot_interval_sec = -1.0;
+    EXPECT_THROW(meso::validate_scenario_config(bad_snapshot, false), std::runtime_error);
 }
 
 }  // namespace
