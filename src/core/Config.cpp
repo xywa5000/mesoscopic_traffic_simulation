@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -508,6 +509,7 @@ ScenarioConfig load_scenario_config(const std::string& path) {
     if (root.contains("output") && root.at("output").is_object()) {
         const auto& j_out = root.at("output");
         cfg.output.dir = get_or(j_out, "dir", cfg.output.dir);
+        cfg.output.timestamp_dir = get_or(j_out, "timestamp_dir", cfg.output.timestamp_dir);
         cfg.output.aggregation_interval_sec =
             get_or(j_out, "aggregation_interval_sec", cfg.output.aggregation_interval_sec);
         cfg.output.edge_snapshot_interval_sec =
@@ -523,6 +525,45 @@ ScenarioConfig load_scenario_config(const std::string& path) {
 
     validate_scenario_config(cfg, true);
     return cfg;
+}
+
+std::string make_timestamped_output_dir(const std::string& base_dir,
+                                        std::optional<std::time_t> timestamp) {
+    const std::time_t raw_time = timestamp.value_or(std::time(nullptr));
+    std::tm local_tm{};
+#ifdef _WIN32
+    if (localtime_s(&local_tm, &raw_time) != 0) {
+        throw std::runtime_error("Failed to format local timestamp for output directory");
+    }
+#else
+    if (localtime_r(&raw_time, &local_tm) == nullptr) {
+        throw std::runtime_error("Failed to format local timestamp for output directory");
+    }
+#endif
+
+    char ts_buf[32];
+    if (std::strftime(ts_buf, sizeof(ts_buf), "%Y-%m-%d_%H-%M-%S", &local_tm) == 0) {
+        throw std::runtime_error("Failed to format local timestamp for output directory");
+    }
+    const std::string ts(ts_buf);
+
+    std::string trimmed = base_dir;
+    while (trimmed.size() > 1 && (trimmed.back() == '/' || trimmed.back() == '\\')) {
+        trimmed.pop_back();
+    }
+    if (trimmed.empty()) {
+        return ts;
+    }
+
+    const fs::path p(trimmed);
+    const fs::path parent = p.parent_path();
+    const std::string name = p.filename().string();
+    if (name.empty() || name == "." || name == "..") {
+        return (p / ts).lexically_normal().string();
+    }
+
+    const std::string prefixed_name = ts + "_" + name;
+    return parent.empty() ? prefixed_name : (parent / prefixed_name).string();
 }
 
 }  // namespace meso

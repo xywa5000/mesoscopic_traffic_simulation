@@ -3,6 +3,7 @@
 #include "core/Types.hpp"
 
 #include <cstdint>
+#include <ctime>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -140,6 +141,7 @@ struct IntersectionsConfig {
 
 struct OutputConfig {
     std::string dir = "data/outputs";
+    bool timestamp_dir = true;
     double aggregation_interval_sec = 60.0;
     double edge_snapshot_interval_sec = 0.0;
     bool export_summary = true;
@@ -166,5 +168,11 @@ ScenarioConfig load_scenario_config(const std::string& path);
 /// Validates an already-populated ScenarioConfig (e.g., constructed in tests).
 /// Throws std::runtime_error on validation failure.
 void validate_scenario_config(const ScenarioConfig& cfg, bool check_input_files = true);
+
+/// Prepends a local `YYYY-MM-DD_HH-MM-SS_` timestamp to the final directory component
+/// of `base_dir` (e.g. `data/outputs/run` -> `data/outputs/2026-12-14_22-58-59_run`).
+/// Uses the current local time when `timestamp` is not provided.
+std::string make_timestamped_output_dir(const std::string& base_dir,
+                                        std::optional<std::time_t> timestamp = std::nullopt);
 
 }  // namespace meso

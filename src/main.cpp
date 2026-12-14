@@ -6,6 +6,7 @@
 #include "sim/Simulator.hpp"
 
 #include <exception>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 
@@ -22,7 +23,16 @@ int main(int argc, char* argv[]) {
 
     try {
         std::cout << "[1/5] Loading scenario config: " << config_path << std::endl;
-        const meso::ScenarioConfig cfg = meso::load_scenario_config(config_path);
+        meso::ScenarioConfig cfg = meso::load_scenario_config(config_path);
+        if (cfg.output.timestamp_dir) {
+            const std::string base_ts_dir = meso::make_timestamped_output_dir(cfg.output.dir);
+            std::string unique_dir = base_ts_dir;
+            std::size_t suffix = 1;
+            while (std::filesystem::exists(unique_dir)) {
+                unique_dir = base_ts_dir + "_" + std::to_string(suffix++);
+            }
+            cfg.output.dir = std::move(unique_dir);
+        }
 
         std::cout << "[2/5] Loading and validating network: " << cfg.inputs.network_path << std::endl;
         const meso::LoadedNetwork loaded =
