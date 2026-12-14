@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <ctime>
 #include <filesystem>
 
 namespace {
@@ -44,6 +45,7 @@ TEST(ConfigTest, LoadsDefaultConfigYaml) {
     EXPECT_DOUBLE_EQ(cfg.intersections.signals.cycle_sec, 90.0);
 
     EXPECT_DOUBLE_EQ(cfg.output.edge_snapshot_interval_sec, 0.0);
+    EXPECT_TRUE(cfg.output.timestamp_dir);
 }
 
 TEST(ConfigTest, RejectsInvalidValidationRules) {
@@ -78,6 +80,35 @@ TEST(ConfigTest, RejectsInvalidValidationRules) {
     auto bad_snapshot = cfg;
     bad_snapshot.output.edge_snapshot_interval_sec = -1.0;
     EXPECT_THROW(meso::validate_scenario_config(bad_snapshot, false), std::runtime_error);
+}
+
+TEST(ConfigTest, FormatsTimestampedOutputDir) {
+    std::tm tm_val{};
+    tm_val.tm_year = 2026 - 1900;
+    tm_val.tm_mon = 12 - 1;
+    tm_val.tm_mday = 14;
+    tm_val.tm_hour = 22;
+    tm_val.tm_min = 58;
+    tm_val.tm_sec = 59;
+    tm_val.tm_isdst = -1;
+    const std::time_t ts = std::mktime(&tm_val);
+    ASSERT_NE(ts, static_cast<std::time_t>(-1));
+
+    EXPECT_EQ(
+        std::filesystem::path(meso::make_timestamped_output_dir("data/outputs/base_01_straight_road", ts)),
+        std::filesystem::path("data/outputs/2026-12-14_22-58-59_base_01_straight_road"));
+    EXPECT_EQ(
+        std::filesystem::path(meso::make_timestamped_output_dir("data/outputs/base_01_straight_road/", ts)),
+        std::filesystem::path("data/outputs/2026-12-14_22-58-59_base_01_straight_road"));
+    EXPECT_EQ(
+        meso::make_timestamped_output_dir("baseline_run", ts),
+        "2026-12-14_22-58-59_baseline_run");
+    EXPECT_EQ(
+        meso::make_timestamped_output_dir(".", ts),
+        "2026-12-14_22-58-59");
+    EXPECT_EQ(
+        meso::make_timestamped_output_dir("", ts),
+        "2026-12-14_22-58-59");
 }
 
 }  // namespace
