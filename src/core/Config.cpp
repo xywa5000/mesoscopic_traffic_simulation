@@ -317,6 +317,9 @@ void validate_scenario_config(const ScenarioConfig& cfg, bool check_input_files)
     if (cfg.routing.allow_centroid_transit) {
         throw std::runtime_error("routing.allow_centroid_transit must be false (centroid transit is forbidden)");
     }
+    if (cfg.routing.reroute_interval_sec < 0.0) {
+        throw std::runtime_error("routing.reroute_interval_sec must be >= 0");
+    }
 
     if (!(cfg.intersections.priority_major_ratio > 0.5 && cfg.intersections.priority_major_ratio <= 1.0)) {
         throw std::runtime_error("intersections.priority_major_ratio must be in (0.5, 1.0]");
@@ -485,6 +488,10 @@ ScenarioConfig load_scenario_config(const std::string& path) {
         }
         cfg.routing.allow_centroid_transit =
             get_or(j_rt, "allow_centroid_transit", cfg.routing.allow_centroid_transit);
+        cfg.routing.dynamic_rerouting =
+            get_or(j_rt, "dynamic_rerouting", cfg.routing.dynamic_rerouting);
+        cfg.routing.reroute_interval_sec =
+            get_or(j_rt, "reroute_interval_sec", cfg.routing.reroute_interval_sec);
     }
 
     // intersections

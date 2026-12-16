@@ -125,6 +125,8 @@ struct DemandProfileConfig {
 struct RoutingConfig {
     RoutingAlgorithm algorithm = RoutingAlgorithm::Dijkstra;
     bool allow_centroid_transit = false;
+    bool dynamic_rerouting = true;
+    double reroute_interval_sec = 30.0;
 };
 
 struct SignalConfig {

@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <functional>
 #include <limits>
 #include <optional>
+#include <queue>
 #include <utility>
 
 namespace meso {
@@ -68,6 +71,16 @@ bool lane_has_any_green(const RoadNetwork& network,
     return false;
 }
 
+struct RevQueueItem {
+    double dist;
+    EdgeId edge;
+
+    bool operator>(const RevQueueItem& other) const noexcept {
+        if (dist != other.dist) return dist > other.dist;
+        return edge > other.edge;
+    }
+};
+
 }  // namespace
 
 Simulator::Simulator(const RoadNetwork& network,
@@ -83,6 +96,242 @@ Simulator::Simulator(const RoadNetwork& network,
       rng_(config_.simulation.seed) {
     state_.init(network_, static_cast<std::size_t>(config_.intersections.priority_history_window_n));
     metrics_.init(network_, config_);
+    init_dynamic_routing();
+}
+
+void Simulator::init_dynamic_routing() {
+    const std::size_t num_edges = network_.edges.size();
+    rev_adj_.assign(num_edges, {});
+    current_edge_costs_.assign(num_edges, 1e-6);
+    for (EdgeId eid = 0; eid < num_edges; ++eid) {
+        current_edge_costs_[eid] = std::max(1e-6, network_.edges[eid].free_travel_time_sec());
+        for (const auto& mov : network_.outgoing_movements(eid)) {
+            if (mov.allowed_part_b_lanes.empty()) continue;
+            if (mov.next_edge < num_edges) {
+                rev_adj_[mov.next_edge].push_back(eid);
+            }
+        }
+    }
+    r_dist_.assign(num_edges, std::numeric_limits<double>::infinity());
+    r_seen_.assign(num_edges, 0);
+    r_closed_.assign(num_edges, 0);
+    r_stamp_ = 0;
+    last_costs_t_ = -1e18;
+    dynamic_tables_.clear();
+}
+
+void Simulator::refresh_edge_costs(double t) {
+    const double interval = config_.routing.reroute_interval_sec;
+    const bool fresh = (last_costs_t_ >= 0.0) &&
+                       ((interval > 0.0) ? (t < last_costs_t_ + interval - 1e-9)
+                                         : (std::abs(t - last_costs_t_) < 1e-12));
+    if (fresh) {
+        return;
+    }
+
+    last_costs_t_ = t;
+    const std::size_t num_edges = network_.edges.size();
+    for (std::size_t eid = 0; eid < num_edges; ++eid) {
+        const Edge& e = network_.edges[eid];
+        const EdgeQueues& eq = state_.edge_queues[eid];
+        const std::uint32_t occ_a = eq.part_a_occupancy();
+        const std::uint32_t occ_b = eq.part_b_occupancy();
+        const std::uint32_t occ = occ_a + occ_b;
+        const double t_free = e.free_travel_time_sec();
+
+        if (occ == 0) {
+            current_edge_costs_[eid] = std::max(1e-6, t_free);
+            continue;
+        }
+
+        const std::uint32_t cap_a = e.part_a.lanes_count * e.part_a.capacity_per_lane;
+        const std::uint32_t cap_b = e.part_b.lanes_count * e.part_b.capacity_per_lane;
+        const double total_cap = static_cast<double>(std::max<std::uint32_t>(1, cap_a + cap_b));
+        const double load = static_cast<double>(occ) / total_cap;
+
+        const double sig_factor =
+            (signal_plans_.get_plan(e.to_node) != nullptr && e.highway != RoadClass::Connector)
+                ? 0.35
+                : 1.0;
+        const double eff_sps = std::max(
+            0.05,
+            static_cast<double>(std::max<std::uint32_t>(1, e.part_b.lanes_count)) *
+                e.part_b.sat_flow_per_lane_sps * sig_factor);
+        const double queue_delay = static_cast<double>(occ) / eff_sps;
+
+        double head_dwell = 0.0;
+        for (const auto& lq : eq.part_a) {
+            if (!lq.empty()) {
+                head_dwell = std::max(head_dwell, t - state_.vehicles[lq.front().vehicle_slot].t_enter_edge);
+            }
+        }
+        for (const auto& lq : eq.part_b) {
+            if (!lq.empty()) {
+                head_dwell = std::max(head_dwell, t - state_.vehicles[lq.front().vehicle_slot].t_enter_edge);
+            }
+        }
+
+        double spill_penalty = 0.0;
+        if (load > 0.70) {
+            const double excess = (load - 0.70) / 0.30;
+            spill_penalty = 120.0 * excess * excess;
+        }
+        if (cap_a > 0 && occ_a >= cap_a) {
+            spill_penalty += 240.0;
+        }
+
+        current_edge_costs_[eid] = std::max(1e-6, std::max(t_free, head_dwell) + queue_delay + spill_penalty);
+    }
+}
+
+const Simulator::DynamicTargetTable& Simulator::get_or_update_target_table(NodeId target, double t) {
+    refresh_edge_costs(t);
+
+    DynamicTargetTable& table = dynamic_tables_[target];
+    const double interval = config_.routing.reroute_interval_sec;
+    const bool fresh = (table.computed_at_t >= 0.0) &&
+                       ((interval > 0.0) ? (t < table.computed_at_t + interval - 1e-9)
+                                         : (std::abs(t - table.computed_at_t) < 1e-12));
+    if (fresh) {
+        return table;
+    }
+
+    const std::size_t num_edges = network_.edges.size();
+    table.next_edge.assign(num_edges, INVALID_EDGE_ID);
+    table.dist.assign(num_edges, std::numeric_limits<double>::infinity());
+
+    ++r_stamp_;
+    if (r_stamp_ == 0) {
+        std::fill(r_seen_.begin(), r_seen_.end(), 0);
+        std::fill(r_closed_.begin(), r_closed_.end(), 0);
+        r_stamp_ = 1;
+    }
+
+    std::priority_queue<RevQueueItem, std::vector<RevQueueItem>, std::greater<RevQueueItem>> pq;
+    if (target < network_.nodes.size()) {
+        for (EdgeId eid : network_.nodes[target].incoming_edges) {
+            if (eid >= num_edges) continue;
+            const double c = current_edge_costs_[eid];
+            r_seen_[eid] = r_stamp_;
+            r_dist_[eid] = c;
+            table.dist[eid] = c;
+            table.next_edge[eid] = INVALID_EDGE_ID;
+            pq.push(RevQueueItem{c, eid});
+        }
+    }
+
+    while (!pq.empty()) {
+        const RevQueueItem top = pq.top();
+        pq.pop();
+
+        const EdgeId eid = top.edge;
+        if (r_closed_[eid] == r_stamp_) {
+            continue;
+        }
+        r_closed_[eid] = r_stamp_;
+
+        for (EdgeId prev_eid : rev_adj_[eid]) {
+            if (r_closed_[prev_eid] == r_stamp_) {
+                continue;
+            }
+            const Edge& prev_e = network_.edges[prev_eid];
+            // Hard rule: never transit through intermediate Centroid nodes.
+            if (network_.nodes[prev_e.to_node].type == NodeType::Centroid) {
+                continue;
+            }
+
+            const double cand = top.dist + current_edge_costs_[prev_eid];
+            if (r_seen_[prev_eid] != r_stamp_ || cand < r_dist_[prev_eid]) {
+                r_seen_[prev_eid] = r_stamp_;
+                r_dist_[prev_eid] = cand;
+                table.dist[prev_eid] = cand;
+                table.next_edge[prev_eid] = eid;
+                pq.push(RevQueueItem{cand, prev_eid});
+            }
+        }
+    }
+
+    table.computed_at_t = t;
+    return table;
+}
+
+bool Simulator::build_dynamic_suffix(const DynamicTargetTable& table,
+                                     EdgeId start_next_edge,
+                                     NodeId target,
+                                     const std::vector<EdgeId>& visited_prefix,
+                                     std::size_t prefix_len,
+                                     std::vector<EdgeId>& out_suffix) const {
+    out_suffix.clear();
+    const std::size_t num_edges = network_.edges.size();
+    EdgeId cur = start_next_edge;
+
+    while (cur != INVALID_EDGE_ID) {
+        if (cur >= num_edges || out_suffix.size() >= num_edges) {
+            return false;
+        }
+        for (std::size_t i = 0; i < prefix_len; ++i) {
+            if (visited_prefix[i] == cur) {
+                return false;
+            }
+        }
+        for (EdgeId seen_e : out_suffix) {
+            if (seen_e == cur) {
+                return false;
+            }
+        }
+
+        out_suffix.push_back(cur);
+        const NodeId to_nid = network_.edges[cur].to_node;
+        if (to_nid == target) {
+            return true;
+        }
+        if (network_.nodes[to_nid].type == NodeType::Centroid) {
+            return false;
+        }
+        cur = table.next_edge[cur];
+    }
+    return false;
+}
+
+void Simulator::reroute_vehicle_at_part_a(Vehicle& veh, EdgeId current_eid, double t) {
+    if (veh.route_index + 1 >= veh.path.size()) {
+        return;
+    }
+
+    const DynamicTargetTable& table = get_or_update_target_table(veh.target, t);
+    const EdgeId cur_next = veh.path[veh.route_index + 1];
+    const EdgeId best_next = (current_eid < table.next_edge.size()) ? table.next_edge[current_eid] : INVALID_EDGE_ID;
+
+    if (best_next == INVALID_EDGE_ID || best_next == cur_next) {
+        return;
+    }
+    if (network_.find_movement(current_eid, best_next) == nullptr) {
+        return;
+    }
+
+    double cur_rem_cost = 0.0;
+    for (std::size_t i = static_cast<std::size_t>(veh.route_index) + 1; i < veh.path.size(); ++i) {
+        const EdgeId eid = veh.path[i];
+        cur_rem_cost += (eid < current_edge_costs_.size()) ? current_edge_costs_[eid] : 0.0;
+    }
+
+    const double new_rem_cost = (best_next < table.dist.size())
+        ? table.dist[best_next]
+        : std::numeric_limits<double>::infinity();
+
+    // Hysteresis prevents route oscillation on nearly tied paths.
+    if (!(new_rem_cost + std::max(2.0, 0.05 * cur_rem_cost) < cur_rem_cost)) {
+        return;
+    }
+
+    std::vector<EdgeId> suffix;
+    if (!build_dynamic_suffix(table, best_next, veh.target, veh.path,
+                              static_cast<std::size_t>(veh.route_index) + 1, suffix)) {
+        return;
+    }
+
+    veh.path.resize(static_cast<std::size_t>(veh.route_index) + 1);
+    veh.path.insert(veh.path.end(), suffix.begin(), suffix.end());
 }
 
 bool Simulator::inject_vehicle(NodeId source, NodeId target) {
@@ -92,6 +341,30 @@ bool Simulator::inject_vehicle(NodeId source, NodeId target) {
     }
 
     const double t = state_.t_current;
+    if (config_.routing.dynamic_rerouting && source < network_.nodes.size()) {
+        const DynamicTargetTable& table = get_or_update_target_table(target, t);
+        double cur_cost = 0.0;
+        for (EdgeId eid : route.path) {
+            cur_cost += (eid < current_edge_costs_.size()) ? current_edge_costs_[eid] : 0.0;
+        }
+        EdgeId best_e0 = INVALID_EDGE_ID;
+        double best_cost = std::numeric_limits<double>::infinity();
+        for (EdgeId e0 : network_.nodes[source].outgoing_edges) {
+            if (e0 < table.dist.size() && table.dist[e0] < best_cost) {
+                best_cost = table.dist[e0];
+                best_e0 = e0;
+            }
+        }
+        if (best_e0 != INVALID_EDGE_ID && best_e0 != route.path[0] &&
+            best_cost + std::max(2.0, 0.05 * cur_cost) < cur_cost) {
+            const std::vector<EdgeId> empty_prefix;
+            std::vector<EdgeId> dyn_path;
+            if (build_dynamic_suffix(table, best_e0, target, empty_prefix, 0, dyn_path) && !dyn_path.empty()) {
+                route.path = std::move(dyn_path);
+            }
+        }
+    }
+
     Vehicle v;
     v.source = source;
     v.target = target;
@@ -462,12 +735,15 @@ void Simulator::step_internal_transitions(double t) {
                 }
 
                 const std::uint32_t slot = lq_a.front().vehicle_slot;
-                const Vehicle& veh = state_.vehicles[slot];
+                Vehicle& veh = state_.vehicles[slot];
                 std::optional<LaneIndex> dest_b;
 
                 if (e.to_node == veh.target || veh.route_index + 1 >= veh.path.size()) {
                     dest_b = pick_least_loaded_lane(eq.part_b);
                 } else {
+                    if (config_.routing.dynamic_rerouting) {
+                        reroute_vehicle_at_part_a(veh, eid, t);
+                    }
                     const EdgeId next_eid = veh.path[veh.route_index + 1];
                     const OutgoingMovement* mov = network_.find_movement(eid, next_eid);
                     if (mov != nullptr) {

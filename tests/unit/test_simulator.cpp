@@ -739,4 +739,91 @@ TEST(SimulatorTest, EdgeSnapshotsFlushToDiskWhenBufferExceedsThreshold) {
     std::filesystem::remove_all(tmp_out);
 }
 
+TEST(SimulatorTest, DynamicReroutingAtPartASwitchesToUncongestedBranchAndTargetPartB) {
+    // Diamond: C1 -> E_IN (Part B: lane 0='through', lane 1='right') -> J1
+    // From J1:
+    //   - E_MAIN (90 deg, through, 100m @ 36km/h = 10s free) -> J_BOTTLENECK -> E_BOTTLENECK (180 vph) -> C2
+    //   - E_ALT  (180 deg, right, 150m @ 36km/h = 15s free) -> C2
+    // Static route prefers E_MAIN (10s + bottleneck < 15s? Actually let's make E_BOTTLENECK free time 2s -> total 12s < 15s).
+    // Once E_MAIN fills up, a vehicle on E_IN transitioning Part A -> Part B must reroute onto E_ALT
+    // and enter Part B lane 1 ('right').
+    nlohmann::json net_json = {
+        {"nodes", {
+            {{"id", "C1"}, {"type", "centroid"}, {"has_traffic_lights", false},
+             {"incoming_edge_ids", nlohmann::json::array()}, {"outgoing_edge_ids", {"E_IN"}},
+             {"topology_clockwise", {"E_IN"}}, {"_incident_bearings", {{"E_IN", 90.0}}}},
+            {{"id", "J1"}, {"type", "merge_diverge"}, {"has_traffic_lights", false},
+             {"incoming_edge_ids", {"E_IN"}}, {"outgoing_edge_ids", {"E_MAIN", "E_ALT"}},
+             {"topology_clockwise", {"E_MAIN", "E_ALT", "E_IN"}},
+             {"_incident_bearings", {{"E_IN", 270.0}, {"E_MAIN", 90.0}, {"E_ALT", 180.0}}}},
+            {{"id", "J_BN"}, {"type", "merge_diverge"}, {"has_traffic_lights", false},
+             {"incoming_edge_ids", {"E_MAIN"}}, {"outgoing_edge_ids", {"E_BN"}},
+             {"topology_clockwise", {"E_BN", "E_MAIN"}},
+             {"_incident_bearings", {{"E_MAIN", 270.0}, {"E_BN", 90.0}}}},
+            {{"id", "C2"}, {"type", "centroid"}, {"has_traffic_lights", false},
+             {"incoming_edge_ids", {"E_BN", "E_ALT"}}, {"outgoing_edge_ids", nlohmann::json::array()},
+             {"topology_clockwise", {"E_BN", "E_ALT"}},
+             {"_incident_bearings", {{"E_BN", 270.0}, {"E_ALT", 0.0}}}}
+        }},
+        {"edges", {
+            {{"id", "E_IN"}, {"from_node", "C1"}, {"to_node", "J1"}, {"highway", "primary"},
+             {"speed_limit_kmh", 3600.0},
+             {"part_a", {{"length_m", 70.0}, {"lanes_count", 1}}},
+             {"part_b", {{"length_m", 70.0}, {"lanes_count", 2}, {"lane_turns", {"through", "right"}}}}},
+            {{"id", "E_MAIN"}, {"from_node", "J1"}, {"to_node", "J_BN"}, {"highway", "primary"},
+             {"speed_limit_kmh", 36.0}, {"total_length_m", 100.0},  // 10s free
+             {"part_a", {{"length_m", 14.0}, {"lanes_count", 1}}},
+             {"part_b", {{"length_m", 86.0}, {"lanes_count", 1}, {"lane_turns", {"through"}}}}},
+            {{"id", "E_BN"}, {"from_node", "J_BN"}, {"to_node", "C2"}, {"highway", "connector"},
+             {"speed_limit_kmh", 36.0}, {"total_length_m", 20.0},   // 2s free (total main = 12s)
+             {"part_a", {{"length_m", 7.0}, {"lanes_count", 1}}},
+             {"part_b", {{"length_m", 13.0}, {"lanes_count", 1}, {"lane_turns", {"through"}}}}},
+            {{"id", "E_ALT"}, {"from_node", "J1"}, {"to_node", "C2"}, {"highway", "primary"},
+             {"speed_limit_kmh", 36.0}, {"total_length_m", 150.0},  // 15s free > 12s
+             {"part_a", {{"length_m", 70.0}, {"lanes_count", 1}}},
+             {"part_b", {{"length_m", 80.0}, {"lanes_count", 1}, {"lane_turns", {"through"}}}}}
+        }}
+    };
+
+    auto cfg = make_base_sim_config(60.0, 1.0);
+    cfg.physics.saturation_flow_by_highway[meso::RoadClass::Primary] = 3600.0;
+    cfg.physics.saturation_flow_by_highway[meso::RoadClass::Connector] = 180.0;  // 1 veh / 20s
+    cfg.routing.dynamic_rerouting = true;
+    cfg.routing.reroute_interval_sec = 0.0;
+    cfg.output.include_move_events = true;
+
+    const auto loaded = meso::NetworkLoader::load_from_json(net_json, cfg.physics);
+    const auto plans = meso::SignalPlanner::plan_all(loaded.network, cfg.intersections.signals);
+    meso::Simulator sim(loaded.network, plans, cfg, meso::DemandGenerator(loaded.network, cfg, {}),
+                        meso::create_router(loaded.network, meso::RoutingAlgorithm::Dijkstra));
+
+    const auto c1 = *loaded.network.find_node("C1");
+    const auto c2 = *loaded.network.find_node("C2");
+    const auto e_in_id = *loaded.network.find_edge("E_IN");
+    const auto e_alt_id = *loaded.network.find_edge("E_ALT");
+
+    // Inject platoon of 10 vehicles: first few enter E_MAIN/E_BN and jam E_MAIN;
+    // subsequent vehicles on E_IN must reroute onto E_ALT and use Part B lane 1 ('right').
+    for (int k = 0; k < 10; ++k) {
+        ASSERT_TRUE(sim.inject_vehicle(c1, c2));
+    }
+    const auto sum = sim.run();
+    assert_invariants(loaded.network, sim);
+
+    bool saw_alt_route = false;
+    bool saw_right_part_b_lane = false;
+    for (const auto& ev : sim.metrics().events()) {
+        if (ev.type == meso::VehicleEventType::Move && ev.edge_id == e_alt_id) {
+            saw_alt_route = true;
+        }
+        if (ev.type == meso::VehicleEventType::Move &&
+            ev.edge_id == e_in_id && ev.to_segment == "PART_B" && ev.lane_idx == 1) {
+            saw_right_part_b_lane = true;
+        }
+    }
+    EXPECT_TRUE(saw_alt_route);
+    EXPECT_TRUE(saw_right_part_b_lane);
+    EXPECT_GT(sum.total_arrived, 4U);
+}
+
 }  // namespace
