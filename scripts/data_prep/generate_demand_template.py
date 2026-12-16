@@ -23,6 +23,9 @@ Usage:
 
     # Pre-fill with realistic baseline heuristic values (can still be edited):
     python scripts/data_prep/generate_demand_template.py --preset-heuristic --format yaml
+
+    # Pre-fill with morning peak heuristic (strong center attraction, low external exit weight):
+    python scripts/data_prep/generate_demand_template.py --preset-morning-peak --format yaml
 """
 
 import os
@@ -111,6 +114,7 @@ def get_compass_and_sector(lon: float, lat: float):
 def build_traffic_generation_template(
     network_data: dict,
     preset_heuristic: bool = False,
+    preset_morning_peak: bool = False,
     absorption_ratio: float = 1.0,
 ) -> dict:
     """
@@ -149,7 +153,7 @@ def build_traffic_generation_template(
         label_str = " ".join(label_parts) + f" — {direction} ({dist_km} km od centrum)"
 
         # Heuristic baseline estimate (if requested)
-        if preset_heuristic:
+        if preset_heuristic or preset_morning_peak:
             rate_map = {
                 "motorway": 1600.0,
                 "trunk": 1200.0,
@@ -163,7 +167,16 @@ def build_traffic_generation_template(
 
         map_id = e.get("short_id", f"E{idx + 1}")
         sim_node_id = sim_node_lookup.get(map_id, f"ENTRY_{map_id}")
-        absorption_rate = round(default_rate * absorption_ratio, 1) if preset_heuristic else 0.0
+        if preset_morning_peak:
+            # In morning peak external corridors mainly feed inbound traffic into the city
+            target_weight = round(default_rate * 0.15, 1)
+            absorption_rate = target_weight
+        elif preset_heuristic:
+            absorption_rate = round(default_rate * absorption_ratio, 1)
+            target_weight = absorption_rate
+        else:
+            absorption_rate = 0.0
+            target_weight = 0.0
         sources_ext.append({
             "id": e["id"],
             "map_id": map_id,
@@ -179,7 +192,7 @@ def build_traffic_generation_template(
             "coordinates": {"lon": round(lon, 5), "lat": round(lat, 5)},
             "input_vehicles_per_hour": default_rate,
             "absorption_vehicles_per_hour": absorption_rate,
-            "target_weight": absorption_rate,
+            "target_weight": target_weight,
         })
 
     sources_centroids = []
@@ -201,15 +214,33 @@ def build_traffic_generation_template(
         else:
             label_str = f"Kwartał osiedlowy — {district} [{direction}, {dist_km} km]"
 
-        if preset_heuristic:
+        if preset_morning_peak:
+            base_rate = max(30.0, road_len_km * 25.0)
+            if dist_km <= 3.0:
+                # City center: low morning outbound generation, high workplace/service attraction
+                default_rate = round(max(15.0, base_rate * 0.4), 0)
+                target_weight = round(base_rate * 4.0, 1)
+            elif dist_km <= 6.0:
+                # Inner ring: balanced-to-elevated attraction
+                default_rate = round(max(25.0, base_rate * 0.9), 0)
+                target_weight = round(base_rate * 1.6, 1)
+            else:
+                # Outer residential neighborhoods: strong outbound commuter generation
+                default_rate = round(max(35.0, base_rate * 1.15), 0)
+                target_weight = round(base_rate * 0.5, 1)
+            absorption_rate = target_weight
+        elif preset_heuristic:
             # Approx 25 vehicles per hour per km of residential street grid (morning outbound peak)
             default_rate = round(max(30.0, road_len_km * 25.0), 0)
+            absorption_rate = round(default_rate * absorption_ratio, 1)
+            target_weight = absorption_rate
         else:
             default_rate = 0.0
+            absorption_rate = 0.0
+            target_weight = 0.0
 
         map_id = c.get("short_id", f"C{idx + 1}")
         sim_node_id = sim_node_lookup.get(map_id, f"CENTROID_{map_id}")
-        absorption_rate = round(default_rate * absorption_ratio, 1) if preset_heuristic else 0.0
         sources_centroids.append({
             "id": c["id"],
             "map_id": map_id,
@@ -226,7 +257,7 @@ def build_traffic_generation_template(
             "coordinates": {"lon": round(lon, 5), "lat": round(lat, 5)},
             "input_vehicles_per_hour": default_rate,
             "absorption_vehicles_per_hour": absorption_rate,
-            "target_weight": absorption_rate,
+            "target_weight": target_weight,
         })
 
     template = {
@@ -278,6 +309,11 @@ def main():
         help="Pre-fill placeholder values using network hierarchy and residential street length heuristic."
     )
     parser.add_argument(
+        "--preset-morning-peak",
+        action="store_true",
+        help="Pre-fill values tuned for morning peak (strong center attraction, outbound suburbs, low external exit weights)."
+    )
+    parser.add_argument(
         "--absorption-ratio",
         type=float,
         default=1.0,
@@ -298,6 +334,7 @@ def main():
     template = build_traffic_generation_template(
         network_data,
         preset_heuristic=args.preset_heuristic,
+        preset_morning_peak=args.preset_morning_peak,
         absorption_ratio=args.absorption_ratio,
     )
 

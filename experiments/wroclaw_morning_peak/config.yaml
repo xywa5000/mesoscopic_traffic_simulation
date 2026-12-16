@@ -1,0 +1,126 @@
+# Scenariusz testowy: Poranny Szczyt we Wrocławiu (5.5h = 19800 s)
+# Harmonogram profilu popytu:
+#   - 00:00 - 00:30 (    0 -  1800 s): 0.5h rozgrzewka (warmup_sec = 1800)
+#   - 00:30 - 01:30 ( 1800 -  5400 s): 1.0h powolnego wzrostu
+#   - 01:30 - 03:30 ( 5400 - 12600 s): 2.0h szczyt poranny (peak)
+#   - 03:30 - 04:30 (12600 - 16200 s): 1.0h spowolnienia
+#   - 04:30 - 05:30 (16200 - 19800 s): 1.0h spokoju / wygaszania (teardown)
+
+inputs:
+  network_path: "data/processed/wroclaw_simulation_network.json"
+  demand_path: "experiments/wroclaw_morning_peak/demand.yaml"
+  closures: []
+
+simulation:
+  delta_t_sec: 1.0          # krok czasowy symulacji [s]
+  duration_sec: 19800.0     # łączny czas trwania symulacji [s] (5.5h)
+  warmup_sec: 1800.0        # 0.5h rozgrzewki wyłączonej ze statystyk post-warmup [s]
+  seed: 42                  # ziarno RNG dla pełnej deterministyczności
+
+physics:
+  effective_vehicle_length_m: 7.0       # długość pojazdu z buforem [m]
+  min_lane_capacity: 1                  # minimalna pojemność jednego pasa [poj.]
+  default_saturation_flow_vph: 1800.0   # bazowa przepustowość nasycenia [poj./h/pas]
+  accumulator_max_cap: 1.0              # limit górny akumulatora
+  saturation_flow_by_highway:
+    motorway: 2100.0
+    motorway_link: 1900.0
+    trunk: 2000.0
+    primary: 1800.0
+    secondary: 1650.0
+    tertiary: 1500.0
+    connector: 1200.0
+
+demand_distribution:
+  mode: "gravity"                   # "gravity" | "weighted" | "uniform_reachable" | "explicit_matrix"
+  alpha: 1.0                        # wykładnik wagi atrakcyjności celu W_j
+  beta: 0.7                         # nieco mniejsze tłumienie odległością, by dojazdy docierały do centrum
+  min_distance_km: 2.5              # minimalna odległość odniesienia ograniczająca mikro-podróże
+  center_attraction_bias: 2.8       # umiarkowanie mocniejsze przyciąganie celów bliżej centrum
+  category_multipliers:
+    external_to_internal: 1.0       # wloty zewnętrzne kierowane do miasta
+    external_to_external: 0.05      # marginalny tranzyt zewnętrzny
+    internal_to_external: 0.05      # bardzo niski udział wyjazdów z miasta
+    internal_to_internal: 1.0       # intensywna wymiana ruchu między centroidami
+  od_overrides: []                  # opcjonalnie: [{from: "ENTRY_E5", to: "ENTRY_E12", share: 0.20}]
+
+demand_profile:
+  generation_mode: "poisson"
+  default_segments:
+    - t_start_sec: 0.0
+      t_end_sec: 1800.0             # 0.5h rozgrzewka (wczesny ranek ~5:30-6:00: niski ruch)
+      type: "linear"
+      from: 0.08
+      to: 0.20
+    - t_start_sec: 1800.0
+      t_end_sec: 5400.0             # 1h powolny wzrost (~6:00-7:00)
+      type: "linear"
+      from: 0.20
+      to: 0.80
+    - t_start_sec: 5400.0
+      t_end_sec: 12600.0            # 2h peak (~7:00-9:00)
+      type: "sinusoidal"
+      baseline: 0.80
+      amplitude: 0.08
+      period_sec: 1800.0
+      phase_rad: 0.0
+    - t_start_sec: 12600.0
+      t_end_sec: 16200.0            # 1h spowolnienie po szczycie (~9:00-10:00)
+      type: "linear"
+      from: 0.80
+      to: 0.30
+    - t_start_sec: 16200.0
+      t_end_sec: 19800.0            # 1h spokój międzyszczytowy / teardown (~10:00-11:00)
+      type: "linear"
+      from: 0.30
+      to: 0.22
+  external_segments:
+    - t_start_sec: 0.0
+      t_end_sec: 1800.0             # 0.5h rozgrzewka (wczesny ranek ~5:30-6:00: niski ruch)
+      type: "linear"
+      from: 0.10
+      to: 0.25
+    - t_start_sec: 1800.0
+      t_end_sec: 5400.0             # 1h powolny wzrost (~6:00-7:00, nieco mocniejszy napływ dojazdowy)
+      type: "linear"
+      from: 0.25
+      to: 0.85
+    - t_start_sec: 5400.0
+      t_end_sec: 12600.0            # 2h peak (~7:00-9:00)
+      type: "sinusoidal"
+      baseline: 0.85
+      amplitude: 0.08
+      period_sec: 1800.0
+      phase_rad: 0.0
+    - t_start_sec: 12600.0
+      t_end_sec: 16200.0            # 1h spowolnienie po szczycie (~9:00-10:00)
+      type: "linear"
+      from: 0.85
+      to: 0.30
+    - t_start_sec: 16200.0
+      t_end_sec: 19800.0            # 1h spokój międzyszczytowy / teardown (~10:00-11:00)
+      type: "linear"
+      from: 0.30
+      to: 0.22
+
+routing:
+  algorithm: "dijkstra"
+  allow_centroid_transit: false
+
+intersections:
+  priority_major_ratio: 0.75
+  priority_history_window_n: 20
+  signals:
+    cycle_sec: 60.0
+    all_red_sec: 1.0
+    min_green_sec: 5.0
+
+output:
+  dir: "data/outputs/wroclaw_morning_peak"
+  timestamp_dir: true
+  aggregation_interval_sec: 60.0    # interwał agregacji natężeń na krawędziach [s]
+  edge_snapshot_interval_sec: 0.0   # 0 = wyłączone (heatmapa i mapa użyją edge_metrics.csv)
+  export_summary: true
+  export_edge_metrics: true
+  export_vehicle_events: true
+  include_move_events: false
