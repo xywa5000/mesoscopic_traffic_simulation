@@ -1079,6 +1079,63 @@ def merge_parallel_road_edges(
     return merged_edges, total_merged_count
 
 
+def relax_simplified_junction_lane_turns(
+    sim_nodes: dict,
+    sim_edges: list,
+    simplified_junction_cids: set,
+) -> int:
+    """
+    Relaxes degenerate uniform one-sided `part_b.lane_turns` (e.g. ['right', 'right', 'right']
+    or ['left', 'left']) on multi-lane approaches entering simplified/collapsed roundabouts or
+    multi-node clustered junctions that feed >= 2 distinct outgoing road arms.
+    Preserves legitimate single-exit slip lanes and multi-turn exclusions (e.g. ['left', 'right']).
+    """
+    edges_by_id = {e["id"]: e for e in sim_edges}
+    relaxed_count = 0
+    one_sided_turns = {"left", "slight_left", "right", "slight_right"}
+
+    for e in sim_edges:
+        if e.get("highway") == "connector":
+            continue
+        v_id = e["to_node"]
+        if v_id not in simplified_junction_cids:
+            continue
+
+        part_b = e.get("part_b", {})
+        lt = part_b.get("lane_turns") or []
+        if len(lt) < 2:
+            continue
+        unique_turns = {str(t).strip() for t in lt}
+        if len(unique_turns) != 1:
+            continue
+        only_turn = next(iter(unique_turns))
+        if only_turn not in one_sided_turns:
+            continue
+
+        v_node = sim_nodes.get(v_id)
+        if not v_node:
+            continue
+        non_backtrack_outs = [
+            oeid
+            for oeid in v_node.get("outgoing_edge_ids", [])
+            if oeid in edges_by_id
+            and edges_by_id[oeid].get("highway") != "connector"
+            and edges_by_id[oeid].get("to_node") != e["from_node"]
+        ]
+        if len(non_backtrack_outs) < 2:
+            continue
+
+        part_b["lane_turns"] = ["none"] * len(lt)
+        relaxed_count += 1
+
+    if relaxed_count > 0:
+        print(
+            f"[+] Relaxed degenerate uniform lane_turns to 'none' on {relaxed_count:,} "
+            f"multi-lane approaches into simplified junctions/roundabouts."
+        )
+    return relaxed_count
+
+
 def assign_traffic_lights_from_approaches(
     sim_nodes: dict,
     sim_edges: list,
@@ -1235,12 +1292,16 @@ def classify_node_types(sim_nodes: dict, edges_list: list):
         # Check if connected to motorway / trunk infrastructure
         has_motorway = any(h in ("motorway", "motorway_link", "trunk", "trunk_link") for h in hw_classes)
         distinct_neighbors = set()
+        distinct_road_neighbors = set()
         for e in incident_edges:
-            distinct_neighbors.add(e["from_node"] if e["to_node"] == nid else e["to_node"])
+            nbr = e["from_node"] if e["to_node"] == nid else e["to_node"]
+            distinct_neighbors.add(nbr)
+            if e.get("highway") != "connector":
+                distinct_road_neighbors.add(nbr)
 
         if node.get("has_traffic_lights"):
-            if len(distinct_neighbors) == 2:
-                # Straight-road pedestrian crossing / uncontracted split, not an intersection
+            if len(distinct_road_neighbors) == 2:
+                # Straight-road pedestrian crossing / connector-only junction, not a road intersection
                 node["has_traffic_lights"] = False
             else:
                 node["type"] = "signalized_intersection"
@@ -1444,6 +1505,7 @@ def build_simulation_graph(
     node_highway_types = defaultdict(set)
     skeleton_adj = defaultdict(set)
     way_endpoints = set()
+    roundabout_nids = set()
 
     for w in skeleton_ways:
         layer = w.get("layer", 1 if w.get("is_bridge", False) else 0)
@@ -1452,6 +1514,8 @@ def build_simulation_graph(
         if nids:
             way_endpoints.add(nids[0])
             way_endpoints.add(nids[-1])
+        if str(w.get("junction") or "").strip().lower() == "roundabout":
+            roundabout_nids.update(nids)
         for i, nid in enumerate(nids):
             node_layers[nid] = max(node_layers.get(nid, 0), layer)
             node_layers_set[nid].add(layer)
@@ -1535,11 +1599,14 @@ def build_simulation_graph(
     # Create node mapping: raw node_id -> intersection node_id
     node_to_cluster_id = {}
     sim_nodes = {}
+    simplified_junction_cids = set()
 
     for idx, cl in enumerate(clusters):
         cid = f"INT_{idx + 1}"
         for nid in cl["member_node_ids"]:
             node_to_cluster_id[nid] = cid
+        if len(cl["member_node_ids"]) > 1 or any(nid in roundabout_nids for nid in cl["member_node_ids"]):
+            simplified_junction_cids.add(cid)
 
         sim_nodes[cid] = {
             "id": cid,
@@ -1576,20 +1643,42 @@ def build_simulation_graph(
     ext_entry_mapping = {}
     for idx, e in enumerate(ext_entries):
         eid = e.get("short_id", f"E{idx + 1}")
-        # Find which cluster it maps to, or create dedicated entry node
-        member_nids = e.get("node_ids", [])
-        mapped_cluster = None
+        # Collect all clusters referenced by any endpoint of this external entry
+        # (dual-carriageway entries wider than cluster_radius_m may split into 2 clusters in Stage 1).
+        member_nids = list(
+            e.get("node_ids") or ([] if e.get("node_id") is None else [e["node_id"]])
+        )
+        mapped_clusters = []
         for mn in member_nids:
-            if mn in node_to_cluster_id:
-                mapped_cluster = node_to_cluster_id[mn]
-                break
+            cl_id = node_to_cluster_id.get(mn)
+            if cl_id and cl_id not in mapped_clusters:
+                mapped_clusters.append(cl_id)
 
-        if mapped_cluster:
-            sim_nodes[mapped_cluster]["type"] = "external_entry"
-            sim_nodes[mapped_cluster]["map_id"] = eid
-            sim_nodes[mapped_cluster]["name"] = e.get("name")
-            sim_nodes[mapped_cluster]["ref"] = e.get("ref")
-            ext_entry_mapping[eid] = mapped_cluster
+        if mapped_clusters:
+            primary_cluster = mapped_clusters[0]
+            if len(mapped_clusters) > 1:
+                secondary_set = set(mapped_clusters[1:])
+                for raw_nid, cl_id in list(node_to_cluster_id.items()):
+                    if cl_id in secondary_set:
+                        node_to_cluster_id[raw_nid] = primary_cluster
+                for sec_id in mapped_clusters[1:]:
+                    sec_node = sim_nodes.pop(sec_id, None)
+                    if sec_node and sec_node.get("has_traffic_lights"):
+                        sim_nodes[primary_cluster]["has_traffic_lights"] = True
+                if e.get("lon") is not None and e.get("lat") is not None:
+                    sim_nodes[primary_cluster]["coords"] = [
+                        round(e["lon"], 7),
+                        round(e["lat"], 7),
+                    ]
+
+            for mn in member_nids:
+                node_to_cluster_id[mn] = primary_cluster
+
+            sim_nodes[primary_cluster]["type"] = "external_entry"
+            sim_nodes[primary_cluster]["map_id"] = eid
+            sim_nodes[primary_cluster]["name"] = e.get("name")
+            sim_nodes[primary_cluster]["ref"] = e.get("ref")
+            ext_entry_mapping[eid] = primary_cluster
         else:
             cid = f"ENTRY_{eid}"
             sim_nodes[cid] = {
@@ -1911,6 +2000,13 @@ def build_simulation_graph(
             pocket_default_length_m=pocket_default_length_m,
             edge_signals=edge_signals,
         )
+
+    # Relax degenerate uniform one-sided turn_lanes (e.g. ['right', 'right', 'right']) on collapsed roundabouts / multi-node junctions
+    relax_simplified_junction_lane_turns(
+        sim_nodes=sim_nodes,
+        sim_edges=sim_edges,
+        simplified_junction_cids=simplified_junction_cids,
+    )
 
     # Stage 2: Detect traffic lights on finalized (vertex = intersection, edge = road) graph
     sig_count = assign_traffic_lights_from_approaches(

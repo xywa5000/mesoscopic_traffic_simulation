@@ -316,44 +316,60 @@ def test_dual_carriageway_box_merges_into_single_intersection():
 
 
 def test_signal_snaps_across_way_split_to_centroid_gateway():
+    from scripts.data_prep.build_simulation_graph import snap_traffic_signals_to_junctions
+
     # Skeleton road split at node 3 (degree-2 way endpoint) between signal node 2 and gateway node 4.
-    # Node 4 is degree 2 in skeleton_adj (1 -> 4 -> 5), but connected to centroid C1 via connector.
-    toy_data = {
-        "skeleton_nodes": {
-            "1": [17.00000, 51.00000],
-            "2": [17.00140, 51.00000],  # ~98m east of 1 (signal)
-            "3": [17.00155, 51.00000],  # ~10.5m east of 2 (OSM way split, deg 2)
-            "4": [17.00175, 51.00000],  # ~14m east of 3 (~24.5m from signal 2, gateway to C1)
-            "5": [17.00320, 51.00000],  # ~100m east of 4
+    # Node 4 is degree 2 in skeleton_adj (1 -> 4 -> 5), connected only to centroid C1 via connector.
+    nodes_coords = {
+        1: (17.00000, 51.00000),
+        2: (17.00140, 51.00000),   # ~98m east of 1 (signal)
+        3: (17.00155, 51.00000),   # ~10.5m east of 2 (OSM way split, deg 2)
+        4: (17.00175, 51.00000),   # ~14m east of 3 (~24.5m from signal 2, gateway to C1)
+        5: (17.00320, 51.00000),   # ~100m east of 4
+    }
+    skeleton_ways = [
+        {
+            "id": 1001,
+            "name": "Główna",
+            "highway": "tertiary",
+            "rank": 5,
+            "is_bridge": False,
+            "oneway": "no",
+            "lanes": 1,
+            "maxspeed": "50",
+            "layer": 0,
+            "node_ids": [1, 2, 3],
+            "coords": [[17.00000, 51.00000], [17.00140, 51.00000], [17.00155, 51.00000]],
         },
-        "skeleton_ways": [
-            {
-                "id": 1001,
-                "name": "Główna",
-                "highway": "tertiary",
-                "rank": 5,
-                "is_bridge": False,
-                "oneway": "no",
-                "lanes": 1,
-                "maxspeed": "50",
-                "layer": 0,
-                "node_ids": [1, 2, 3],
-                "coords": [[17.00000, 51.00000], [17.00140, 51.00000], [17.00155, 51.00000]],
-            },
-            {
-                "id": 1002,
-                "name": "Główna",
-                "highway": "tertiary",
-                "rank": 5,
-                "is_bridge": False,
-                "oneway": "no",
-                "lanes": 1,
-                "maxspeed": "50",
-                "layer": 0,
-                "node_ids": [3, 4, 5],
-                "coords": [[17.00155, 51.00000], [17.00175, 51.00000], [17.00320, 51.00000]],
-            },
-        ],
+        {
+            "id": 1002,
+            "name": "Główna",
+            "highway": "tertiary",
+            "rank": 5,
+            "is_bridge": False,
+            "oneway": "no",
+            "lanes": 1,
+            "maxspeed": "50",
+            "layer": 0,
+            "node_ids": [3, 4, 5],
+            "coords": [[17.00155, 51.00000], [17.00175, 51.00000], [17.00320, 51.00000]],
+        },
+    ]
+
+    # Signal snapping across the way-split still resolves to gateway node 4,
+    # while classify_node_types strips signals on straight 2-road-arm roads (pedestrian crossings).
+    snapped = snap_traffic_signals_to_junctions(
+        skeleton_ways=skeleton_ways,
+        candidate_nids={1, 4, 5},
+        nodes_coords=nodes_coords,
+        traffic_signal_nids={2},
+        signal_snap_radius_m=45.0,
+    )
+    assert 4 in snapped
+
+    toy_data = {
+        "skeleton_nodes": {str(k): list(v) for k, v in nodes_coords.items()},
+        "skeleton_ways": skeleton_ways,
         "centroids": [
             {"id": "centroid_1", "short_id": "C1", "lon": 17.00175, "lat": 51.00100}
         ],
@@ -372,8 +388,10 @@ def test_signal_snaps_across_way_split_to_centroid_gateway():
     )
 
     sig_nodes = [n for n in graph["nodes"] if n["type"] == "signalized_intersection"]
-    assert len(sig_nodes) == 1
-    assert sig_nodes[0]["has_traffic_lights"] is True
+    assert len(sig_nodes) == 0
+    prio_nodes = [n for n in graph["nodes"] if n["type"] == "priority_intersection"]
+    assert len(prio_nodes) == 1
+    assert prio_nodes[0]["has_traffic_lights"] is False
 
 
 def test_wide_dual_carriageway_cycle_merges_via_graph():
@@ -823,3 +841,121 @@ def test_contract_network_filters_narrow_median_sliver_centroid():
     )
     assert len(result["centroids"]) == 1
     assert result["centroids"][0]["internal_road_length_m"] >= 100.0
+
+
+def test_wide_dual_carriageway_external_entry_merges_into_bidirectional_node():
+    # Two one-way carriageways of an external entry spaced ~135m apart (> cluster_radius_m=35m)
+    # must merge into a single bidirectional external_entry node (in=1, out=1) with no cul_de_sac.
+    toy_data = {
+        "skeleton_nodes": {
+            "1": [17.00000, 51.00000],   # inbound entry end
+            "2": [17.00200, 51.00000],   # interior junction inbound
+            "3": [17.00200, 51.00120],   # interior junction outbound
+            "4": [17.00000, 51.00120],   # outbound exit end (~133m north of node 1)
+            "5": [17.00350, 51.00060],   # downstream node
+        },
+        "skeleton_ways": [
+            {
+                "id": 1, "name": "Trasa S5", "highway": "motorway", "rank": 1,
+                "oneway": "yes", "lanes": 2, "maxspeed": "120", "layer": 0,
+                "node_ids": [1, 2],
+                "coords": [[17.00000, 51.00000], [17.00200, 51.00000]],
+            },
+            {
+                "id": 2, "name": "Trasa S5", "highway": "motorway", "rank": 1,
+                "oneway": "yes", "lanes": 2, "maxspeed": "120", "layer": 0,
+                "node_ids": [3, 4],
+                "coords": [[17.00200, 51.00120], [17.00000, 51.00120]],
+            },
+            {
+                "id": 3, "name": "Poprzeczna", "highway": "primary", "rank": 3,
+                "oneway": "no", "lanes": 1, "maxspeed": "50", "layer": 0,
+                "node_ids": [2, 3, 5, 2],
+                "coords": [
+                    [17.00200, 51.00000],
+                    [17.00200, 51.00120],
+                    [17.00350, 51.00060],
+                    [17.00200, 51.00000],
+                ],
+            },
+        ],
+        "centroids": [],
+        "external_entries": [
+            {
+                "id": "external_entry_1",
+                "short_id": "E1",
+                "node_id": 1,
+                "node_ids": [1, 4],
+                "lon": 17.00000,
+                "lat": 51.00060,
+                "highway": "motorway",
+                "name": "Trasa S5",
+            }
+        ],
+        "connectors": [],
+        "traffic_signals": [],
+    }
+
+    graph = build_simulation_graph(toy_data, cluster_radius_m=35.0, pocket_default_length_m=50.0)
+    ext_nodes = [n for n in graph["nodes"] if n["type"] == "external_entry"]
+    cul_de_sac_nodes = [n for n in graph["nodes"] if n["type"] == "cul_de_sac"]
+
+    assert len(ext_nodes) == 1
+    assert ext_nodes[0]["map_id"] == "E1"
+    assert len(ext_nodes[0]["incoming_edge_ids"]) == 1
+    assert len(ext_nodes[0]["outgoing_edge_ids"]) == 1
+    assert len(cul_de_sac_nodes) == 0
+
+
+def test_relax_uniform_turn_lanes_only_on_simplified_multi_exit_junctions():
+    from scripts.data_prep.build_simulation_graph import relax_simplified_junction_lane_turns
+
+    sim_nodes = {
+        "INT_RB": {"id": "INT_RB", "outgoing_edge_ids": ["E_OUT1", "E_OUT2", "E_OUT3"]},
+        "INT_SLIP": {"id": "INT_SLIP", "outgoing_edge_ids": ["E_SLIP_OUT"]},
+        "INT_TJUNC": {"id": "INT_TJUNC", "outgoing_edge_ids": ["E_T1", "E_T2"]},
+    }
+    sim_edges = [
+        # 1. Collapsed roundabout with 3 exits and degenerate ['right', 'right', 'right'] -> should relax to ['none']*3
+        {
+            "id": "E_IN_RB",
+            "from_node": "INT_A",
+            "to_node": "INT_RB",
+            "highway": "secondary",
+            "part_b": {"lanes_count": 3, "lane_turns": ["right", "right", "right"]},
+        },
+        # 2. Simplified junction with only 1 outgoing exit -> must keep ['right', 'right']
+        {
+            "id": "E_IN_SLIP",
+            "from_node": "INT_B",
+            "to_node": "INT_SLIP",
+            "highway": "tertiary",
+            "part_b": {"lanes_count": 2, "lane_turns": ["right", "right"]},
+        },
+        # 3. Legitimate T-junction exclusion ['left', 'right'] -> must stay ['left', 'right']
+        {
+            "id": "E_IN_TJUNC",
+            "from_node": "INT_C",
+            "to_node": "INT_TJUNC",
+            "highway": "secondary",
+            "part_b": {"lanes_count": 2, "lane_turns": ["left", "right"]},
+        },
+        {"id": "E_OUT1", "from_node": "INT_RB", "to_node": "INT_X1", "highway": "secondary"},
+        {"id": "E_OUT2", "from_node": "INT_RB", "to_node": "INT_X2", "highway": "tertiary"},
+        {"id": "E_OUT3", "from_node": "INT_RB", "to_node": "INT_X3", "highway": "tertiary"},
+        {"id": "E_SLIP_OUT", "from_node": "INT_SLIP", "to_node": "INT_Y1", "highway": "tertiary"},
+        {"id": "E_T1", "from_node": "INT_TJUNC", "to_node": "INT_Z1", "highway": "secondary"},
+        {"id": "E_T2", "from_node": "INT_TJUNC", "to_node": "INT_Z2", "highway": "secondary"},
+    ]
+
+    relaxed = relax_simplified_junction_lane_turns(
+        sim_nodes=sim_nodes,
+        sim_edges=sim_edges,
+        simplified_junction_cids={"INT_RB", "INT_SLIP", "INT_TJUNC"},
+    )
+    assert relaxed == 1
+    assert sim_edges[0]["part_b"]["lane_turns"] == ["none", "none", "none"]
+    assert sim_edges[1]["part_b"]["lane_turns"] == ["right", "right"]
+    assert sim_edges[2]["part_b"]["lane_turns"] == ["left", "right"]
+
+

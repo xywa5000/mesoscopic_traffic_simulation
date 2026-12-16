@@ -85,18 +85,22 @@ TEST(NetworkLoaderTest, LoadsAndValidatesWroclawNetwork) {
     const auto loaded = meso::NetworkLoader::load_from_file(net_path.string(), physics);
 
     EXPECT_TRUE(loaded.validation.ok());
-    EXPECT_EQ(loaded.network.nodes.size(), 2911U);
-    EXPECT_EQ(loaded.network.edges.size(), 9479U);
+    EXPECT_EQ(loaded.network.nodes.size(), 2906U);
+    EXPECT_EQ(loaded.network.edges.size(), 9477U);
 
-    // Check known one-way external entries (in_degree == 0) in current Wroclaw JSON
+    // E9, E18, E37 dual-carriageway external entries must be merged and bidirectional.
     for (const char* map_id : {"E9", "E18", "E37"}) {
-        const auto eid = loaded.network.find_node(map_id);
-        ASSERT_TRUE(eid.has_value()) << "Missing external entry " << map_id;
-        EXPECT_NE(std::find(loaded.validation.zero_in_degree_endpoints.begin(),
+        const auto nid = loaded.network.find_node(map_id);
+        ASSERT_TRUE(nid.has_value()) << "Missing external entry " << map_id;
+        EXPECT_FALSE(loaded.network.nodes[*nid].incoming_edges.empty())
+            << map_id << " should have incoming edges";
+        EXPECT_FALSE(loaded.network.nodes[*nid].outgoing_edges.empty())
+            << map_id << " should have outgoing edges";
+        EXPECT_EQ(std::find(loaded.validation.zero_in_degree_endpoints.begin(),
                             loaded.validation.zero_in_degree_endpoints.end(),
-                            *eid),
+                            *nid),
                   loaded.validation.zero_in_degree_endpoints.end())
-            << map_id << " should be flagged as zero_in_degree";
+            << map_id << " must not be flagged as zero_in_degree";
     }
 
     // Every active source in Wroclaw should reach at least one target without centroid transit.
