@@ -314,12 +314,22 @@ NodeSignalPlan SignalPlanner::plan_node(const RoadNetwork& network,
         EdgeId out_edge;
         double weight;
     };
+    auto compute_mov_weight = [](const Edge& in_e, const OutgoingMovement& mov) noexcept {
+        const int prio = road_class_priority(in_e.highway);
+        const double road_w = std::pow(1.0 + static_cast<double>(prio), 2.0) / 3.0;
+        const double lanes_w = static_cast<double>(std::max<std::uint32_t>(1, in_e.part_b.lanes_count));
+        const bool is_main_dir = (mov.turn == TurnDirection::Through ||
+                                  mov.turn == TurnDirection::SlightLeft ||
+                                  mov.turn == TurnDirection::SlightRight);
+        const double dir_w = is_main_dir ? 1.5 : 0.85;
+        return road_w * lanes_w * dir_w;
+    };
+
     std::vector<MovItem> items;
     for (EdgeId in_eid : node.incoming_edges) {
         const Edge& in_e = network.edges[in_eid];
-        const double w = 1.0 + static_cast<double>(road_class_priority(in_e.highway));
         for (const auto& mov : network.outgoing_movements(in_eid)) {
-            items.push_back(MovItem{in_eid, mov.next_edge, w});
+            items.push_back(MovItem{in_eid, mov.next_edge, compute_mov_weight(in_e, mov)});
         }
     }
 

@@ -135,11 +135,16 @@ TEST(SignalPlannerTest, ExtendsCycleWhenCycleTooShortAndPlansAllWroclawSignals) 
     EXPECT_TRUE(j_plan->cycle_extended);
     EXPECT_DOUBLE_EQ(j_plan->cycle_sec, 52.0);
 
-    // Also plan all 317 signalized intersections on Wroclaw network.
+    // Also plan all signalized intersections on Wroclaw network.
     const auto wro_path = source_dir() / "data" / "processed" / "wroclaw_simulation_network.json";
     const auto wro_loaded = meso::NetworkLoader::load_from_file(wro_path.string(), meso::PhysicsConfig{});
     const auto wro_plans = meso::SignalPlanner::plan_all(wro_loaded.network, meso::SignalConfig{});
-    EXPECT_EQ(wro_plans.plans.size(), 317U);
+    std::size_t expected_sig_count = 0;
+    for (const auto& n : wro_loaded.network.nodes) {
+        if (n.has_traffic_lights) ++expected_sig_count;
+    }
+    EXPECT_GT(expected_sig_count, 150U);
+    EXPECT_EQ(wro_plans.plans.size(), expected_sig_count);
 
     // Check every signalized node's plan covers all legal movements without intra-phase conflicts.
     for (const auto& plan : wro_plans.plans) {
@@ -155,6 +160,66 @@ TEST(SignalPlannerTest, ExtendsCycleWhenCycleTooShortAndPlansAllWroclawSignals) 
             }
         }
     }
+}
+
+TEST(SignalPlannerTest, ConnectorsReceiveOwnPhasesWithStrongArterialPriority) {
+    nlohmann::json net_json = make_4way_signalized_json(true);
+    // Attach an extra centroid connector into signalized node J at 45 deg
+    net_json["nodes"].push_back({
+        {"id", "C_CONN"}, {"type", "centroid"}, {"has_traffic_lights", false},
+        {"incoming_edge_ids", {"J_C"}}, {"outgoing_edge_ids", {"C_J"}},
+        {"topology_clockwise", {"J_C", "C_J"}},
+        {"_incident_bearings", {{"C_J", 225.0}, {"J_C", 225.0}}}
+    });
+    net_json["edges"].push_back({
+        {"id", "C_J"}, {"from_node", "C_CONN"}, {"to_node", "J"}, {"highway", "connector"},
+        {"speed_limit_kmh", 30.0}, {"total_length_m", 100.0},
+        {"part_a", {{"length_m", 50.0}, {"lanes_count", 1}}},
+        {"part_b", {{"length_m", 50.0}, {"lanes_count", 1}, {"lane_turns", {"through"}}}}
+    });
+    net_json["edges"].push_back({
+        {"id", "J_C"}, {"from_node", "J"}, {"to_node", "C_CONN"}, {"highway", "connector"},
+        {"speed_limit_kmh", 30.0}, {"total_length_m", 100.0},
+        {"part_a", {{"length_m", 50.0}, {"lanes_count", 1}}},
+        {"part_b", {{"length_m", 50.0}, {"lanes_count", 1}, {"lane_turns", {"through"}}}}
+    });
+    for (auto& jn : net_json["nodes"]) {
+        if (jn["id"] == "J") {
+            jn["incoming_edge_ids"].push_back("C_J");
+            jn["outgoing_edge_ids"].push_back("J_C");
+            jn["topology_clockwise"] = {"J_N", "N_J", "J_C", "C_J", "J_E", "E_J", "J_S", "S_J", "J_W", "W_J"};
+            jn["_incident_bearings"]["C_J"] = 45.0;
+            jn["_incident_bearings"]["J_C"] = 45.0;
+        }
+    }
+
+    const auto loaded = meso::NetworkLoader::load_from_json(net_json, meso::PhysicsConfig{});
+    ASSERT_TRUE(loaded.validation.ok());
+    const auto plans = meso::SignalPlanner::plan_all(loaded.network, meso::SignalConfig{});
+    const auto j_id = *loaded.network.find_node("J");
+    const auto* plan = plans.get_plan(j_id);
+    ASSERT_NE(plan, nullptr);
+
+    // Connector movements must be mapped in phases, while primary phases receive longer green.
+    const auto c_j_eid = *loaded.network.find_edge("C_J");
+    const auto j_n_eid = *loaded.network.find_edge("J_N");
+    const auto s_j_eid = *loaded.network.find_edge("S_J");
+
+    double connector_green = 0.0;
+    double arterial_green = 0.0;
+    for (const auto& ph : plan->phases) {
+        const double g = ph.green_end_sec - ph.green_start_sec;
+        for (const auto& [ie, oe] : ph.movements) {
+            if (ie == c_j_eid && oe == j_n_eid) {
+                connector_green += g;
+            }
+            if (ie == s_j_eid && oe == j_n_eid) {
+                arterial_green += g;
+            }
+        }
+    }
+    EXPECT_GT(connector_green, 0.0);
+    EXPECT_GT(arterial_green, connector_green);
 }
 
 }  // namespace
