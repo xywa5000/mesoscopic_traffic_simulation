@@ -1,6 +1,6 @@
 # Mesoscopic Traffic Simulation
 
-Wydajny, hybrydowy system do mezoskopowej symulacji ruchu drogowego oraz optymalizacji sieci transportowych w oparciu o C++20 (rdzeń obliczeniowy) oraz Python 3.11+ (przygotowanie danych, eksperymenty, ewaluacja).
+Wydajny, hybrydowy system do mezoskopowej symulacji ruchu drogowego oraz optymalizacji sieci transportowych oparty na C++20 (rdzeń obliczeniowy) oraz Pythonie 3.10+ (przygotowanie danych, eksperymenty, analiza i wizualizacja wyników).
 
 ---
 
@@ -8,170 +8,356 @@ Wydajny, hybrydowy system do mezoskopowej symulacji ruchu drogowego oraz optymal
 
 ```text
 mesoscopic_traffic_simulation/
-├── CMakeLists.txt          # Główny plik konfiguracyjny budowania silnika (C++20)
-├── pyproject.toml          # Konfiguracja środowiska i zależności warstwy Python
-├── .gitignore              # Reguły ignorowania plików binarnych, tymczasowych i danych
-├── README.md               # Dokumentacja projektu
+├── CMakeLists.txt                   # Konfiguracja budowania silnika C++20 (meso_sim)
+├── pyproject.toml                   # Konfiguracja środowiska i zależności Python
+├── .gitignore                       # Reguły ignorowania plików binarnych, tymczasowych i danych
+├── README.md                        # Dokumentacja projektu
 │
-├── data/                   # Zarządzanie danymi (ignorowane w Git oprócz .gitkeep)
-│   ├── raw/                # Surowe pliki (np. wroclaw.osm.pbf)
-│   ├── processed/          # Przetworzone grafy drogowe, macierze OD (origin-destination)
-│   └── outputs/            # Wyniki i logi z przeprowadzonych symulacji
+├── data/                            # Katalog danych (ignorowany w Git poza .gitkeep)
+│   ├── raw/                         # Surowe dane OSM (np. wroclaw.osm.pbf)
+│   ├── processed/                   # Przetworzone grafy drogowe i szablony popytu
+│   └── outputs/                     # Wyniki symulacji, logi, wykresy i animacje
 │
-├── docs/                   # Dokumentacja badawcza i techniczna
-│   ├── literature/         # Notatki z przeglądu literatury (.md)
-│   ├── model/              # Sformułowanie modelu matematycznego (LaTeX / .tex)
-│   └── api/                # Konfiguracja dokumentacji kodu (np. Doxygen)
+├── docs/                            # Dokumentacja techniczna i badawcza
+│   ├── api/                         # Kontrakt danych Python <-> C++ (data_contract.md)
+│   ├── architecture/                # Architektura silnika C++ (cpp_engine.md)
+│   ├── literature/                  # Notatki z przeglądu literatury
+│   └── model/                       # Sformułowanie modelu mezoskopowego (mesoscopic_model.md)
 │
-├── src/                    # Kody źródłowe silnika symulacyjnego (C++20)
-│   ├── core/               # Reprezentacja sieci drogowej (węzły, krawędzie, przepustowości)
-│   ├── sim/                # Mezoskopowy silnik symulacyjny (dynamika kolejek i przepływów)
-│   ├── opt/                # Algorytmy optymalizacyjne (heurystyki, metaheurystyki)
-│   ├── solvers/            # Interfejsy do zewnętrznych solverów MILP (HiGHS, SCIP, GLPK)
-│   └── main.cpp            # Punkt wejścia aplikacji symulacyjnej
+├── src/                             # Kody źródłowe silnika symulacyjnego (C++20)
+│   ├── core/                        # Reprezentacja sieci, walidacja i planowanie sygnalizacji
+│   ├── sim/                         # Silnik symulacyjny (kolejki pasów, routing, popyt, metryki)
+│   ├── opt/                         # Moduły optymalizacyjne
+│   ├── solvers/                     # Interfejsy do zewnętrznych solverów MILP (HiGHS, SCIP, GLPK)
+│   └── main.cpp                     # Punkt wejścia CLI silnika (meso_sim)
 │
-├── scripts/                # Narzędzia i potoki przetwarzania danych (Python 3.11+)
-│   ├── data_prep/          # Pobieranie i parsowanie OSM, ekstrakcja geometrii i grafu
-│   ├── exp_runner/         # Automatyzacja uruchamiania batchy eksperymentów
-│   └── utils/              # Narzędzia pomocnicze (walidacja danych, konwersje formatów)
+├── scripts/                         # Narzędzia i potoki przetwarzania w Pythonie
+│   ├── analysis/                    # Analiza wyników, wykresy, heatmapy i animacje mapy
+│   ├── data_prep/                   # Pobieranie OSM, kontrakcja grafu, budowa sieci dla C++
+│   ├── exp_runner/                  # Automatyzacja uruchamiania eksperymentów
+│   └── utils/                       # Narzędzia pomocnicze (hierarchia drogowa OSM)
 │
-├── notebooks/              # Środowisko analizy eksploracyjnej i wizualizacji
-│   ├── 01_data_eda.ipynb   # Eksploracja danych wejściowych z Wrocławia
-│   └── 02_results.ipynb    # Ilościowa ocena wyników i wykresy porównawcze
+├── notebooks/                       # Notatniki Jupyter do eksploracji i analizy
+│   ├── 01_data_eda.ipynb            # Eksploracja danych wejściowych z Wrocławia
+│   └── 02_results.ipynb             # Ocena ilościowa wyników symulacji
 │
-├── experiments/            # Konfiguracje scenariuszy badawczych (YAML/JSON)
-│   ├── base_scenarios/     # Scenariusze referencyjne (stan obecny)
-│   └── test_cases/         # Konfiguracje zakłóceń/wyłączeń infrastruktury
+├── experiments/                     # Konfiguracje scenariuszy (YAML/JSON)
+│   ├── base_scenarios/              # Scenariusze bazowe i default_config.yaml
+│   ├── wroclaw_morning_peak/        # Scenariusz porannego szczytu we Wrocławiu (config.yaml, demand.yaml)
+│   └── test_cases/                  # Konfiguracje zakłóceń i wyłączeń infrastruktury
 │
-└── tests/                  # Testy automatyczne
-    ├── unit/               # Testy jednostkowe (kalkulacje przepływów, komponenty)
-    └── integration/        # Testy integracyjne (end-to-end: dane -> symulacja -> wynik)
+└── tests/                           # Testy automatyczne
+    ├── unit/                        # Testy jednostkowe (C++ i Python)
+    └── integration/                 # Testy integracyjne (end-to-end)
 ```
 
 ---
 
-## 🛠 Wymagania i Narzędzia
+## Wymagania i Narzędzia
 
-- **C++**: Kompilator wspierający standard C++20 (GCC >= 11, Clang >= 13, MSVC >= 2019/2022) oraz CMake >= 3.20.
+- **C++**: Kompilator wspierający standard C++20 (GCC >= 11, Clang >= 13 lub MSVC >= 2019/2022) oraz CMake >= 3.20.
+- **Biblioteki C++**: `nlohmann_json` oraz `yaml-cpp` (oraz `GTest` opcjonalnie przy `-DBUILD_TESTS=ON`).
 - **Python**: Wersja >= 3.10 (zarządzanie pakietami przez `pip` lub `uv`).
-- **Zewnętrzne biblioteki / Solvery** (opcjonalnie): HiGHS / SCIP / GLPK dla modułu `solvers/`.
+- **Narzędzia systemowe (opcjonalne / do wybranych kroków)**:
+  - `osmium-tool` (`osmium` w `PATH`) — wymagane przez `download_osm.py` do wycinania BBoxa i filtrowania tagów `.osm.pbf`.
+  - `ffmpeg` — opcjonalnie do eksportu animacji mapy w formacie `.mp4` (bez niego animacja zapisywana jest jako `.gif`).
+  - Solvery MILP (HiGHS / SCIP / GLPK) — opcjonalnie dla modułu `src/solvers/`.
 
 ---
 
-## Szybki Start
+## Szybki Start: scenariusz `wroclaw_morning_peak`
 
-### 1. Budowanie silnika symulacyjnego (C++)
+Poniższa ścieżka prowadzi krok po kroku od zbudowania projektu do uruchomienia symulacji porannego szczytu we Wrocławiu (`experiments/wroclaw_morning_peak/config.yaml`) i wygenerowania pełnego podglądu wyników.
+
+### 1. Zbudowanie silnika C++ oraz konfiguracja środowiska Python
 
 ```bash
-# Konfiguracja projektu
+# Konfiguracja i kompilacja silnika C++ (tryb Release)
 cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
-
-# Kompilacja
 cmake --build build --config Release
 
-# Uruchomienie silnika
-./build/meso_sim
-```
-
-### 2. Konfiguracja środowiska Python
-
-```bash
-# Utworzenie i aktywacja środowiska wirtualnego
+# Utworzenie i aktywacja środowiska wirtualnego Python
 python -m venv .venv
-source .venv/bin/activate  # Linux/macOS
-# lub: .venv\Scripts\Activate.ps1  # Windows PowerShell
+source .venv/bin/activate              # Linux/macOS
+# lub w Windows PowerShell: .venv\Scripts\Activate.ps1
 
-# Instalacja zależności
+# Instalacja pakietu i zależności Python
 pip install -e .
-
-# Instalacja zależności deweloperskich (opcjonalnie)
-pip install -e ".[dev]"
 ```
 
-### 3. Przygotowanie danych OSM i filtracja poziomu szczegółowości (Cutoff)
+### 2. Przygotowanie sieci drogowej (jeśli nie została jeszcze wygenerowana)
 
-Projekt umożliwia elastyczne odcinanie sieci drogowej na wybranym poziomie hierarchii funkcjonalnej:
+Scenariusz `wroclaw_morning_peak` korzysta z pliku `data/processed/wroclaw_simulation_network.json` oraz gotowego popytu z `experiments/wroclaw_morning_peak/demand.yaml`. Jeśli katalog `data/processed/` jest pusty (np. po świeżym klonowaniu repozytorium), wygeneruj sieć trzema poleceniami:
 
 ```bash
-# Wyświetlenie dostępnych poziomów odcięcia
-python scripts/data_prep/check_map.py --list-cutoffs
-
-# Pobranie i wycięcie danych z odcięciem na poziomie głównych arterii (primary):
-python scripts/data_prep/download_osm.py --cutoff primary
-
-# Wizualizacja sieci z odcięciem na poziomie dróg zbiorczych (secondary):
-python scripts/data_prep/check_map.py --cutoff secondary
+python scripts/data_prep/download_osm.py
+python scripts/data_prep/contract_network.py
+python scripts/data_prep/build_simulation_graph.py
 ```
+
+Jeśli plik `data/processed/wroclaw_simulation_network.json` już istnieje, możesz pominąć ten krok.
+
+### 3. Uruchomienie symulacji `wroclaw_morning_peak`
+
+```bash
+./build/meso_sim experiments/wroclaw_morning_peak/config.yaml
+```
+
+Konfiguracja scenariusza ma ustawione `timestamp_dir: true`, więc silnik utworzy nowy katalog wynikowy w `data/outputs/` według wzorca:
+
+```text
+data/outputs/<YYYY-MM-DD_HH-MM-SS>_wroclaw_morning_peak/
+```
+
+Dokładna ścieżka katalogu zostanie wypisana na końcu logu konsolowego w linii `Exported outputs to: ...`.
+
+### 4. Wygenerowanie podglądu i wizualizacji wyników
+
+Przekaż ścieżkę wygenerowanego katalogu do skryptu `visualize_results.py`:
+
+```bash
+python scripts/analysis/visualize_results.py data/outputs/<YYYY-MM-DD_HH-MM-SS>_wroclaw_morning_peak
+```
+
+Skrypt automatycznie dopasuje plik sieci (`data/processed/wroclaw_simulation_network.json`) i zapisze komplet wizualizacji w podkatalogu `analysis/` wewnątrz folderu uruchomienia:
+
+- `analysis/route_elongation_over_time.png` — procentowe wydłużenie czasu podróży względem czasu teoretycznego w kolejnych oknach czasowych oraz liczba aktywnych pojazdów w sieci.
+- `analysis/edge_occupancy_heatmap.png` — heatmapa obciążenia dróg (łącznie `Part A + Part B`) w funkcji czasu.
+- `analysis/network_congestion_map.gif` — animowana mapa natężenia i zatorów w sieci drogowej w trakcie trwania symulacji.
+
+---
+
+## Przegląd Wszystkich Komend i Opcji
+
+Poniżej znajduje się pełna referencja poleceń oraz parametrów CLI dostępnych dla silnika C++ oraz skryptów w `scripts/`.
+
+### 1. Silnik symulacyjny C++ (`meso_sim`)
+
+#### Budowanie i kompilacja
+
+```bash
+# Budowanie standardowe (Release)
+cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+
+# Budowanie z testami jednostkowymi i integracyjnymi
+cmake -B build -S . -DBUILD_TESTS=ON
+cmake --build build
+```
+
+#### Uruchamianie symulacji
+
+```bash
+./build/meso_sim <config_file.yaml|json>
+```
+
+Argumentem pozycyjnym jest ścieżka do pliku konfiguracyjnego YAML lub JSON (szczegółowy schemat opisuje [data_contract.md](docs/api/data_contract.md), a szablon znajduje się w [default_config.yaml](experiments/base_scenarios/default_config.yaml)).
+
+Przykładowe uruchomienia gotowych scenariuszy:
+
+```bash
+# Scenariusz miejski (Wrocław - szczyt poranny)
+./build/meso_sim experiments/wroclaw_morning_peak/config.yaml
+
+# Scenariusze bazowe / weryfikacyjne
+./build/meso_sim experiments/base_scenarios/01_straight_road/config.yaml
+./build/meso_sim experiments/base_scenarios/02_four_way_intersection/config.yaml
+./build/meso_sim experiments/base_scenarios/03_three_t_junctions/config.yaml
+```
+
+---
+
+### 2. Pobieranie i filtrowanie danych OSM (`download_osm.py`)
+
+Skrypt pobiera regionalny wyciąg OSM z Geofabrik (`dolnoslaskie-latest.osm.pbf`), wycina obszar Wrocławia za pomocą `osmium extract` i filtruje drogi oraz sygnalizację świetlną (`n/highway=traffic_signals`) do zadanego poziomu hierarchii.
+
+```bash
+python scripts/data_prep/download_osm.py [OPCJE]
+```
+
+Dostępne opcje:
+
+- `--cutoff`, `-c` `{motorway,trunk,primary,secondary,tertiary,residential,service}` — poziom odcięcia hierarchii drogowej (domyślnie: `residential`); uwzględnia wskazany poziom oraz wszystkie klasy wyższe.
+- `--output-name <NAZWA>` — własna nazwa pliku wyjściowego w `data/raw/` (domyślnie `wroclaw_roads.osm.pbf` dla `residential` lub `wroclaw_roads_<cutoff>.osm.pbf` dla pozostałych poziomów).
+- `--list-cutoffs` — wyświetla opis wszystkich poziomów odcięcia wraz z mapowaniem tagów OSM i kończy działanie.
 
 Dostępne poziomy odcięcia:
-* `motorway` – tylko autostrady i AOW (A8/A4)
-* `trunk` – drogi ekspresowe i tranzytowe (+ autostrady)
-* `primary` – główne arterie miejskie i trasy wylotowe
-* `secondary` – drogi zbiorcze i powiatowe
-* `tertiary` – drogi lokalne kluczowe
-* `residential` – pełna sieć drogowa z ulicami osiedlowymi (domyślny)
-* `service` – drogi wewnętrzne, parkingi i dojazdy
 
-### 4. Kontrakcja topologiczna grafu (Super-nodes / Centroids)
+- `motorway` — autostrady i obwodnice szybkiego ruchu (AOW / A8 / A4)
+- `trunk` — drogi ekspresowe i główne trasy tranzytowe (+ `motorway`)
+- `primary` — główne arterie miejskie i drogi wylotowe
+- `secondary` — drogi zbiorcze i powiatowe
+- `tertiary` — drogi lokalne kluczowe
+- `residential` — pełna sieć drogowa z ulicami osiedlowymi (domyślny)
+- `service` — drogi wewnętrzne, parkingi i dojazdy
 
-Zamiast prostego usuwania ulic osiedlowych, algorytm agreguje kwartały/kieszenie osiedlowe otoczone przez drogi wyższej klasy do pojedynczych wierzchołków (`centroids`) połączonych łącznikami wirtualnymi (`connectors`) z punktami wlotowymi do szkieletu (`gateways`):
-
-* **Topologiczny podział wzdłuż rzek i barier wodnych (Podejście 2)**: Kwartały przecięte mostami (np. Odra, Oława, Widawa, Ślęza) są dzielone na niezależne pod-centroidy dla każdego brzegu, co uniemożliwia nierealistyczną „teleportację” pojazdów nad rzekami i odtwarza wąskie gardła na mostach.
-* **Analiza spójności (LCC)**: Automatyczne odrzucanie niespójnych wysp peryferyjnych (np. odciętych pętli pod autostradą A4).
-* **Filtr korytarzy wjazdowych z zewnątrz (`external_entries`)**: Wykrywanie rzeczywistych punktów wlotowych na obrzeżach obszaru symulacji z filtrem odległości od krawędzi BBoxa (`--max-entry-border-dist`, domyślnie 1500 m) odsiewającym ślepe zaułki wewnątrz miasta.
-* **Filtrowanie pasów rozdziału i artefaktów**: Odrzucanie wąskich poligonów między jezdniami (`min_face_width_m = 25 m`) oraz trywialnych przewiązek o zbyt krótkiej sieci wewnętrznej (`min_internal_road_length_m = 60 m`).
+Przykłady:
 
 ```bash
-# Uproszczenie sieci: szkielet do poziomu tertiary, zwijanie uliczek osiedlowych (residential)
+python scripts/data_prep/download_osm.py --list-cutoffs
+python scripts/data_prep/download_osm.py --cutoff primary
+python scripts/data_prep/download_osm.py --cutoff tertiary --output-name wroclaw_skeleton.osm.pbf
+```
+
+---
+
+### 3. Podgląd surowej sieci OSM (`check_map.py`)
+
+Wizualizuje wyekstrahowaną sieć drogową z pliku `.osm.pbf` z podziałem kolorystycznym według klas dróg oraz opcjonalnym filtrowaniem w locie.
+
+```bash
+python scripts/data_prep/check_map.py [OPCJE]
+```
+
+Dostępne opcje:
+
+- `--input`, `-i <ŚCIEŻKA>` — ścieżka do pliku `.osm.pbf` (domyślnie `data/raw/wroclaw_roads.osm.pbf`, z fallbackiem do `data/raw/wroclaw.osm.pbf`).
+- `--output`, `-o <ŚCIEŻKA>` — ścieżka docelowego pliku PNG (domyślnie `data/outputs/wroclaw_network_preview.png` lub `data/outputs/wroclaw_network_<cutoff>.png`).
+- `--cutoff`, `-c <POZIOM>` — filtrowanie sieci w locie do wybranego poziomu hierarchii.
+- `--show`, `-s` — otwarcie interaktywnego okna GUI Matplotlib (wymaga środowiska graficznego `DISPLAY`).
+- `--list-cutoffs` — wyświetla listę dostępnych poziomów odcięcia i kończy działanie.
+
+Przykłady:
+
+```bash
+python scripts/data_prep/check_map.py
+python scripts/data_prep/check_map.py --cutoff primary
+python scripts/data_prep/check_map.py --cutoff secondary --show
+```
+
+---
+
+### 4. Kontrakcja topologiczna sieci (`contract_network.py`)
+
+Agreguje kwartały ulic niższej klasy do pojedynczych wierzchołków (`centroids`) połączonych łącznikami (`connectors`) z punktami wlotowymi na szkielecie drogowym (`internal_gateways`). Algorytm uwzględnia m.in. podział kwartałów wzdłuż rzek i barier wodnych, zachowanie największej spójnej składowej (LCC), wykrywanie korytarzy wjazdowych na obrzeżach (`external_entries`) oraz propagację sygnalizacji świetlnej z ulic dojazdowych.
+
+```bash
+python scripts/data_prep/contract_network.py [OPCJE]
+```
+
+Dostępne opcje:
+
+- `--input`, `-i <ŚCIEŻKA>` — wejściowy plik `.osm.pbf` (domyślnie `data/raw/wroclaw_roads.osm.pbf` lub `wroclaw.osm.pbf`).
+- `--skeleton-level`, `-s <POZIOM>` — poziom szkieletu drogowego zachowywanego wprost (domyślnie: `tertiary`).
+- `--minor-level`, `-m <POZIOM>` — maksymalny poziom ulic lokalnych zwijanych do centroidów (domyślnie: `residential`).
+- `--output`, `-o <ŚCIEŻKA>` — ścieżka wyjściowa JSON (domyślnie: `data/processed/wroclaw_contracted_<skeleton>_<minor>.json`).
+- `--cluster-radius <METRY>` — promień klasteryzacji sąsiednich bramek na wlotach do kwartału w metrach (domyślnie: `45.0`).
+- `--entry-cluster-radius <METRY>` — promień grupowania dwujezdniowych korytarzy wjazdowych z zewnątrz w metrach (domyślnie: `180.0`).
+- `--max-entry-border-dist <METRY>` — maksymalna odległość od krawędzi BBoxa dla punktów `external_entries` w metrach; odfiltrowuje ślepe zaułki wewnątrz miasta (domyślnie: `1500.0`).
+- `--keep-all-components` — wyłącza filtrowanie do największej spójnej składowej (LCC) i zachowuje wszystkie odizolowane wyspy grafu.
+- `--plot-preview`, `-p` — generuje dwa podglądy PNG w `data/outputs/`: czysty (`*_preview.png`) oraz z etykietami centroidów i wjazdów `C1..Cn`, `E1..En` (`*_labeled.png`).
+
+Przykład:
+
+```bash
 python scripts/data_prep/contract_network.py --skeleton-level tertiary --minor-level residential --plot-preview
 ```
 
-Wynik:
-* Struktura grafu zapisywana w `data/processed/wroclaw_contracted_tertiary_residential.json`.
-* Czysty podgląd wizualny w `data/outputs/wroclaw_contracted_tertiary_residential_preview.png`.
-* Podgląd z identyfikatorami (`C1..Cn`, `E1..En`) w `data/outputs/wroclaw_contracted_tertiary_residential_labeled.png`.
+---
 
-### 5. Budowa grafu symulacyjnego dla C++ (Klasteryzacja skrzyżowań, wloty Część A/B)
+### 5. Budowa grafu symulacyjnego dla C++ (`build_simulation_graph.py`)
 
-Dedykowany skrypt przekształca skontrahowaną sieć w pełny, skierowany graf symulacyjny dla silnika mezoskopowego:
-* **Klasteryzacja skrzyżowań (domyślnie 35 m)**: Łączenie mikrowęzłów i łącznic za wysepkami w obrębie tej samej sygnalizacji, z zachowaniem ścisłej separacji skrzyżowań wielopoziomowych (różne warstwy `layer` / wiadukty / tunele).
-* **Scalanie równoległych wlotów / prawoskrętów (`merge_parallel_road_edges`)**: Łączenie osobnych jezdni prawoskrętów lub łącznic łączących tę samą parę węzłów `(X -> V)` z główną jezdnią, z sumowaniem pasów w `Part B` i zachowaniem kolejności `lane_turns` od lewej do prawej.
-* **Partycjonowanie krawędzi (Część A i B)**: Wydzielenie przelotowego odcinka dojazdowego (`Part A`) oraz wlotu / kieszeni skrętowej przed skrzyżowaniem (`Part B`: 50 m lub połowa odcinka) wraz z układem pasów i relacjami skrętu.
-* **Detekcja sygnalizacji świetlnej (`has_traffic_lights`)**: Dwuetapowe przypisywanie sygnalizacji z OSM do węzłów skrzyżowań (na podstawie węzłów w klastrze oraz sygnalizatorów na krawędziach dojazdowych w promieniu `signal_snap_radius_m`, domyślnie 45 m).
-* **Topologia kątowa**: Wyliczenie kolejności wlotów i wylotów wokół każdego wierzchołka zgodnie z ruchem wskazówek zegara (`topology_clockwise`).
+Przekształca skontrahowaną sieć w skierowany graf symulacyjny z klasteryzacją mikrowęzłów skrzyżowań (z separacją warstw `layer` dla wiaduktów/tuneli), podziałem krawędzi na odcinek przelotowy `Part A` i wlot/kieszeń skrętową `Part B`, detekcją sygnalizacji świetlnej, scalaniem równoległych łącznic oraz topologią kątową (`topology_clockwise`).
 
 ```bash
-# Budowa skierowanego grafu symulacyjnego i generowanie podglądu wysokiej rozdzielczości:
+python scripts/data_prep/build_simulation_graph.py [OPCJE]
+```
+
+Dostępne opcje:
+
+- `--input`, `-i <ŚCIEŻKA>` — wejściowy plik JSON po kontrakcji (domyślnie: `data/processed/wroclaw_contracted_tertiary_residential.json`).
+- `--output`, `-o <ŚCIEŻKA>` — wynikowy plik grafu symulacyjnego JSON dla C++ (domyślnie: `data/processed/wroclaw_simulation_network.json`).
+- `--preview`, `-p <ŚCIEŻKA>` — ścieżka wyjściowego podglądu PNG (domyślnie: `data/outputs/wroclaw_simulation_network_preview.png`).
+- `--cluster-radius <METRY>` — promień klasteryzacji węzłów skrzyżowania w metrach (domyślnie: `35.0`).
+- `--pocket-length <METRY>` — domyślna długość odcinka wlotowego `Part B` w metrach (domyślnie: `50.0`).
+- `--signal-snap-radius <METRY>` — promień przypisania sygnalizatorów OSM wzdłuż krawędzi dojazdowych do skrzyżowania w metrach (domyślnie: `45.0`).
+- `--plot-preview` — generuje podgląd całej sieci oraz automatyczne zbliżenie na centrum miasta (`*_center.png`), o ile nie podano `--preview-bbox`.
+- `--preview-dpi <DPI>` — rozdzielczość DPI generowanych plików PNG (domyślnie: `400`).
+- `--preview-bbox <MIN_LON,MIN_LAT,MAX_LON,MAX_LAT>` — własny wycinek geograficzny dla podglądu (np. `16.995,51.088,17.095,51.132`).
+- `--preview-svg` — dodatkowy eksport wektorowego podglądu w formacie `.svg`.
+- `--plot-only` — pomija budowanie grafu i renderuje podgląd bezpośrednio z istniejącego pliku `--output`.
+
+Przykłady:
+
+```bash
 python scripts/data_prep/build_simulation_graph.py --plot-preview
+python scripts/data_prep/build_simulation_graph.py --plot-only --preview-bbox 16.995,51.088,17.095,51.132 --preview-svg
 ```
 
-Wynik:
-* Docelowy graf symulacyjny w `data/processed/wroclaw_simulation_network.json` (wczytywany bezpośrednio przez silnik C++).
-* Wysokiej rozdzielczości mapa grafu symulacyjnego z wyróżnionymi wlotami i sygnalizacją w `data/outputs/wroclaw_simulation_network_preview.png`.
+---
 
-### 6. Generowanie szablonu parametrów generowania ruchu (Popyt / Źródła)
+### 6. Generowanie szablonu popytu (`generate_demand_template.py`)
 
-Aby umożliwić ręczne definiowanie natężenia ruchu wchodzącego do symulacji (zarówno z zewnątrz miasta, jak i z poszczególnych kwartałów osiedlowych), skrypt generuje czytelny plik szablonu (JSON lub YAML) w katalogu `data/processed/`:
+Tworzy edytowalny plik popytu (JSON lub YAML) zawierający listę wszystkich źródeł zewnętrznych (`external_entries`) i kwartałów wewnętrznych (`internal_centroids`) wraz z opisem geograficznym, sektorem miasta i polami natężenia generacji, absorpcji oraz wag atrakcyjności celu.
 
 ```bash
-# Wygenerowanie pustego szablonu (z zerami) w formacie JSON:
-python scripts/data_prep/generate_demand_template.py
-
-# Wygenerowanie szablonu w czytelnym formacie YAML z podpowiedziami heurystycznymi:
-python scripts/data_prep/generate_demand_template.py --format yaml --preset-heuristic
+python scripts/data_prep/generate_demand_template.py [OPCJE]
 ```
 
-Pliki trafiają do `data/processed/traffic_generation_template.[json|yaml]`. Każdy węzeł źródłowy posiada etykietę `map_id` (`E1..En` lub `C1..Cm`) oraz `sim_node_id` odpowiadające grafowi symulacyjnemu.
+Dostępne opcje:
 
-### 7. Uruchamianie testów
+- `--input`, `-i <ŚCIEŻKA>` — wejściowy JSON sieci (domyślnie `data/processed/wroclaw_simulation_network.json`, jeśli istnieje; w przeciwnym razie `data/processed/wroclaw_contracted_tertiary_residential.json`).
+- `--output`, `-o <ŚCIEŻKA>` — ścieżka pliku wynikowego (domyślnie `data/processed/traffic_generation_template.[json|yaml]`).
+- `--format`, `-f` `{json,yaml}` — format pliku wyjściowego (domyślnie: `json`).
+- `--preset-heuristic` — wstępnie wypełnia natężenia na podstawie klasy drogi i długości ulic lokalnych w kwartale.
+- `--preset-morning-peak` — wstępnie wypełnia wartości dla scenariusza porannego szczytu (silne przyciąganie centrum, generacja z osiedli peryferyjnych, niskie wagi wyjazdu na zewnątrz).
+- `--absorption-ratio <WSPÓŁCZYNNIK>` — współczynnik proporcji absorpcji względem generacji używany z `--preset-heuristic` (domyślnie: `1.0`).
 
-- **Python (pytest)**:
-  ```bash
-  pytest
-  ```
-- **C++ (CTest)**:
-  ```bash
-  cmake -B build -S . -DBUILD_TESTS=ON
-  cmake --build build
-  ctest --test-dir build --output-on-failure
-  ```
+Przykłady:
+
+```bash
+python scripts/data_prep/generate_demand_template.py
+python scripts/data_prep/generate_demand_template.py --format yaml --preset-heuristic
+python scripts/data_prep/generate_demand_template.py --format yaml --preset-morning-peak --output experiments/wroclaw_morning_peak/demand.yaml
+```
+
+---
+
+### 7. Analiza i wizualizacja wyników (`visualize_results.py`)
+
+Analizuje pliki wynikowe pojedynczego uruchomienia symulacji (`vehicle_events.csv`, `edge_snapshots.csv` lub `edge_metrics.csv`) i generuje wykres wydłużenia czasu podróży, heatmapę obciążenia dróg (A+B) oraz animowaną mapę zatorów.
+
+```bash
+python scripts/analysis/visualize_results.py <run_dir> [OPCJE]
+```
+
+Argumenty i opcje:
+
+- `run_dir` — ścieżka do katalogu wynikowego symulacji (np. `data/outputs/2026-12-16_17-58-59_wroclaw_morning_peak`).
+- `--network <ŚCIEŻKA>` — ścieżka do pliku JSON sieci (wykrywana automatycznie przez dopasowanie ID krawędzi, jeśli zostanie pominięta).
+- `--out-dir <ŚCIEŻKA>` — katalog zapisu wykresów i animacji (domyślnie: `<run_dir>/analysis`).
+- `--bucket-sec <SEKUNDY>` — rozmiar okna agregacji czasowej w sekundach dla wykresu i heatmapy (domyślnie: `60.0`).
+- `--heatmap-metric` `{occ_pct,occ_ab}` — metryka dla heatmapy i mapy animowanej: `occ_pct` (procent pojemności A+B, domyślna) lub `occ_ab` (bezwzględna liczba pojazdów na drodze A+B).
+- `--top-edges <N>` — liczba najbardziej obciążonych dróg wyświetlanych na heatmapie (domyślnie: `35`).
+- `--include-connectors` — uwzględnia wirtualne łączniki centroidowe w rankingu heatmapy.
+- `--fps <N>` — liczba klatek na sekundę dla animacji mapy (domyślnie: `6`).
+- `--max-frames <N>` — maksymalna liczba klatek próbkowanych do animacji (domyślnie: `120`).
+- `--anim-format` `{gif,mp4}` — format pliku animacji (domyślnie: `gif`; wybór `mp4` wymaga `ffmpeg`, inaczej zapisywany jest `.gif`).
+
+Przykłady:
+
+```bash
+python scripts/analysis/visualize_results.py data/outputs/baseline_run
+python scripts/analysis/visualize_results.py data/outputs/2026-12-16_17-58-59_wroclaw_morning_peak --top-edges 50 --fps 10
+python scripts/analysis/visualize_results.py data/outputs/base_02_four_way_intersection --network experiments/base_scenarios/02_four_way_intersection/network.json --anim-format mp4
+```
+
+---
+
+### 8. Testy automatyczne
+
+#### Python (`pytest`)
+
+Wymaga instalacji zależności deweloperskich (`pip install -e ".[dev]"`):
+
+```bash
+pytest
+```
+
+#### C++ (`CTest` / `GoogleTest`)
+
+```bash
+cmake -B build -S . -DBUILD_TESTS=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
